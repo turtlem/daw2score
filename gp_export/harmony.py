@@ -102,8 +102,10 @@ def detect(proj_path, harmony_idxs, bass_idxs, bpm, chord_idxs=()):
     return [labels[p] if energy[k] > 0.3 else "N" for k, p in enumerate(path)], spb
 
 
-def strums(proj_path, idxs, bpm, slots_per_qn, thr=0.15):
-    """Onset slots (16th grid) and strengths (0-1) of the chord track's audio."""
+def strums(proj_path, idxs, bpm, slots_per_qn, thr=0.15, bars=None, anchors=()):
+    """Onset slots (16th grid) and strengths (0-1) of the chord track's audio. bars: [(slot0, slot1)]
+    of the score, to make the strumming consistent across repeated bars; anchors: drum-hit slots, for
+    ambiguous strums (rhythm.align)."""
     import drums_audio as D
     trs = project.load(proj_path).tracks
     ends = [i["position"] + i["length"] for k in idxs for i in trs[k]["items"]]
@@ -113,11 +115,23 @@ def strums(proj_path, idxs, bpm, slots_per_qn, thr=0.15):
     pk = D.peaks_at(env, fr)
     norm = pk / (np.percentile(pk, 95) + 1e-9)
     slot_s = 60.0 / bpm / slots_per_qn
-    out = {}
+    xs, amps = [], []
     for f, a in zip(fr, norm):
         if a >= thr:
-            s = int(round(f * D.HOP / D.SR / slot_s))
-            out[s] = max(out.get(s, 0), float(min(a, 1.0)))
+            xs.append(f * D.HOP / D.SR / slot_s)
+            amps.append(float(min(a, 1.0)))
+    slots = [int(round(x)) for x in xs]
+    if bars:
+        import rhythm
+        slots, st = rhythm.align(xs, bars, anchors)
+        kept, added, removed = rhythm.conform(slots, bars)
+        print(f"rhythm strums: {st['anchored']} onsets moved to the drums, {st['repeated']} to match repeated bars; "
+              f"strumming made consistent across similar bars: {added} added, {removed} removed")
+    out = {}
+    for s, a in zip(slots, amps):
+        out[s] = max(out.get(s, 0), a)
+    if bars:
+        out = {s: out.get(s, 0.5) for s in kept}
     return out
 
 

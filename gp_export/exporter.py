@@ -9,7 +9,8 @@ message (as the command line always did).
 import os, re, shutil, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import project, transcribe, build_gp, drums_audio, harmony
+import json
+import project, transcribe, build_gp, drums_audio, harmony, drummap
 
 OUT_EXT = (".gp", ".gp5") + build_gp.XML_EXT
 ROLES = ("drums", "bass", "gtr_heavy", "gtr_clean", "gtr_solo", "chords", "vocal", "keys")
@@ -35,13 +36,14 @@ def detect_tempo(proj_path):
 
 def export(proj_path, outs, sel=(), groups=(), chord_specs=(), harmony_idxs=None, tempo=None,
            sections=None, clean_bass=False, drum_map=None, cache=None, roles=None, backing=None,
-           backing_name=None, force=False):
+           backing_name=None, force=False, rhythm=True):
     """outs: output paths (.gp, .gp5, .musicxml, .mxl). sel: track indices (folders expanded; an
     audio drum folder goes to drums_audio). groups: [(name, [indices])] written as one track.
     chord_specs: [(name, [indices])] written as strummed chords; the chords are detected from
     harmony_idxs (default: the chord tracks) + the bass tracks. tempo: None (project), BPM or "auto".
     sections: {bar: name} replacing the project markers. roles: {index: kind} (see ROLES).
-    backing: track indices mixed into the Guitar Pro 8 audio track of each .gp output."""
+    backing: track indices mixed into the Guitar Pro 8 audio track of each .gp output.
+    rhythm: make the transcribed parts' rhythm consistent (drums, repeated bars; rhythm.py)."""
     outs = list(outs)
     roles = dict(roles or {})
     if not outs:
@@ -104,15 +106,24 @@ def export(proj_path, outs, sel=(), groups=(), chord_specs=(), harmony_idxs=None
                 bar = " ".join(dict.fromkeys(labels[k:k + 4]))
                 prog.append(f"{k // 4 + 1}:{bar}")
             print("chords per bar:", " | ".join(prog))
+        bars = None
+        if rhythm:
+            info = dict(P.info)
+            if tempo:
+                info["tempo"], info["tempo_points"] = float(tempo), []
+            end_s = max((i["position"] + i["length"] for t in trs for i in t["items"]), default=0.0)
+            bars = [(m["s0"], m["s1"]) for m in build_gp.build_measures(info, end_s * info["tempo"] / 60.0 + 1)]
+        anchors = drum_slots(P, cache, exported, drum_folders, roles, bpm) if rhythm else set()
         for name, ix in chord_specs:
-            ons = harmony.strums(proj_path, ix, bpm, build_gp.SLOTS_PER_QN)
+            ons = harmony.strums(proj_path, ix, bpm, build_gp.SLOTS_PER_QN, bars=bars, anchors=anchors)
             chord_tracks.append((name, harmony.chord_events(labels, build_gp.SLOTS_PER_QN, ons)))
 
     gp7 = [o for o in outs if o.lower().endswith(".gp")]
     tmp = {o: os.path.splitext(o)[0] + ".tmp.gp5" for o in gp7}
     build_gp.run(proj_path, cache, [tmp.get(o, o) for o in outs], sel_tracks, drum_map=drum_map, tempo=tempo,
                  sections=sections, groups=groups, chord_tracks=chord_tracks, chord_labels=labels,
-                 clean_bass=clean_bass, roles={i: k for i, k in roles.items() if k != "chords"})
+                 clean_bass=clean_bass, roles={i: k for i, k in roles.items() if k != "chords"},
+                 gp7_outs=list(tmp.values()), rhythm_fix=rhythm)
     try:
         for o in gp7:
             to_gp7(tmp[o], o)
@@ -125,6 +136,24 @@ def export(proj_path, outs, sel=(), groups=(), chord_specs=(), harmony_idxs=None
         for o in gp7:
             add_backing.add(o, proj_path, list(backing), name=backing_name, out=o, replace=True)
     return {"outputs": outs, "bpm": bpm}
+
+
+def drum_slots(P, cache, exported, drum_folders, roles, bpm):
+    """16th-note slots of the drum hits of the export (audio drum folders from their cache, MIDI drum
+    tracks from the project), used to place ambiguous strums."""
+    S = build_gp.SLOTS_PER_QN
+    out = set()
+    for i in drum_folders:
+        try:
+            notes = json.load(open(os.path.join(cache, f"{i}.json"), encoding="utf-8"))["notes"]
+        except (OSError, ValueError, KeyError):
+            continue
+        out |= {round(n["start"] * bpm / 60.0 * S) for n in notes}
+    for i in exported:
+        t = P.tracks[i]
+        if any(it.get("src_type") == "MIDI" for it in t["items"]) and                 (roles.get(i) == "drums" or (i not in roles and drummap.is_drum_track(t))):
+            out |= {round(n["start"] * S) for n in build_gp.midi_notes(t["items"], bpm)}
+    return out
 
 
 def to_gp7(src, dst):

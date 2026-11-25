@@ -77,12 +77,14 @@ def main():
                     help="also write the score to this file (.gp, .gp5, .musicxml, .mxl; repeatable)")
     ap.add_argument("--cache")
     ap.add_argument("--force", action="store_true", help="overwrite the output file")
-    ap.add_argument("--drum-map", help="drum note map JSON (default gp_export/drum_maps/ezdrummer3.json)")
+    ap.add_argument("--drum-map", help="drum note map JSON (default: chosen from the drum plugin, see gp_export/drum_maps)")
     ap.add_argument("--tempo", help='BPM overriding the project tempo, or "auto" to detect it')
     ap.add_argument("--section", action="append", metavar="BAR=NAME", help="section marker at a bar (repeatable)")
     ap.add_argument("--chords", action="append", metavar="NAME=trackA+trackB", help="chord track (repeatable)")
     ap.add_argument("--harmony", metavar="trackA+trackB", help="tracks used to detect the chords")
     ap.add_argument("--clean-bass", action="store_true", help="clean transcribed bass tracks")
+    ap.add_argument("--no-rhythm", action="store_true",
+                    help="keep transcribed onsets as rounded (no alignment on the drums and repeated bars)")
     a = ap.parse_args()
 
     P = project.load(a.project)
@@ -108,7 +110,8 @@ def main():
             sys.exit(f"--tempo expects a number or 'auto', got {tempo!r}")
     exporter.export(a.project, [a.out] + a.also, sel=sel, groups=groups, chord_specs=chord_specs,
                     harmony_idxs=harm, tempo=tempo, sections=parse_sections(a.section),
-                    clean_bass=a.clean_bass, drum_map=a.drum_map, cache=a.cache, force=a.force)
+                    clean_bass=a.clean_bass, drum_map=a.drum_map, cache=a.cache, force=a.force,
+                    rhythm=not a.no_rhythm)
 
 
 if __name__ == "__main__":

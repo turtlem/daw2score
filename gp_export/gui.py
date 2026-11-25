@@ -22,7 +22,7 @@ KOFI_URL = "https://ko-fi.com/vincentmouge"
 GITHUB_URL = "https://github.com/turtlem/daw2score"
 RELEASES_API = "https://api.github.com/repos/turtlem/daw2score/releases/latest"
 
-import project, exporter, transcribe
+import project, exporter, transcribe, drummap
 from version import __version__
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -119,11 +119,24 @@ def auto_kind(trs, t):
     if typ == "drum_folder":
         return "drums_audio"
     if typ == "midi":
-        if t.get("drums") or "drum" in t["name"].lower() or "EZdrummer" in t["fx"]:
+        if drummap.is_drum_track(t):
             return "drums"
         k = transcribe.guess_kind(t["name"])
         return "keys" if k == "other" else k
     return transcribe.guess_kind(t["name"])
+
+
+def tempo_suspect(P):
+    """True when the project tempo is probably not the song's: audio only (no MIDI to carry a tempo)
+    and REAPER's default 120 BPM with no tempo map, or a stems folder without a MIDI file."""
+    if any(i.get("src_type") == "MIDI" for t in P.tracks for i in t["items"]):
+        return False
+    if not any(i.get("file") for t in P.tracks for i in t["items"]):
+        return False
+    info = P.info
+    if os.path.isdir(P.path) and not info.get("tempo_source"):
+        return True
+    return abs(info["tempo"] - 120) < 1e-6 and len(info.get("tempo_points") or []) <= 1
 
 
 def track_keys(trs):
@@ -228,8 +241,10 @@ class Main(QMainWindow):
             self.tree.setColumnWidth(c, wd)
         self.tree.headerItem().setToolTip(COL_AUDIO, T("Mixée dans la piste audio du .gp (Guitar Pro 8)",
                                                        "Mixed into the audio track of the .gp (Guitar Pro 8)"))
-        self.tree.headerItem().setToolTip(COL_HARM, T("Écoutée pour détecter les accords des pistes « Guitare (accords) »",
-                                                      "Listened to when detecting the chords of the Guitar (chords) tracks"))
+        self.tree.headerItem().setToolTip(COL_HARM, T("Écoutée pour détecter les accords, écrits dans les pistes en rôle "
+                                                      "« Guitare (accords) » (cocher une guitare la met dans ce rôle)",
+                                                      "Listened to when detecting the chords, written in the tracks with the "
+                                                      "Guitar (chords) role (ticking a guitar gives it that role)"))
         self.tree.headerItem().setToolTip(COL_NAME, T("Les pistes qui portent le même nom sont fusionnées en une seule piste",
                                                       "Tracks with the same name are merged into one score track"))
         self.tree.itemChanged.connect(self._item_changed)
@@ -238,12 +253,12 @@ class Main(QMainWindow):
         v.addWidget(self.tree, 1)
         hint = QLabel(T("Coche les pistes à exporter. Même nom dans la partition = pistes fusionnées "
                         "(ex. un chant réparti sur plusieurs pistes). Un dossier de micros de batterie "
-                        "s'exporte en une seule piste de batterie. « Accords » : pistes écoutées pour "
-                        "détecter les accords (par défaut, les pistes en rôle Guitare (accords)).",
+                        "s'exporte en une seule piste de batterie. Pour une tab en accords, choisis le rôle « Guitare (accords) » ; "
+                        "la colonne « Accords » choisit les pistes écoutées pour les détecter (par défaut, ces guitares).",
                         "Tick the tracks to export. Same name in the score = merged tracks (e.g. a lead "
                         "vocal split over several tracks). A folder of drum mics exports as one drum track. "
-                        "Chords: tracks listened to when detecting the chords (by default, the tracks "
-                        "with the Guitar (chords) role)."))
+                        "For a chord tab, choose the Guitar (chords) role; the Chords column picks the tracks "
+                        "listened to when detecting them (by default, those guitars)."))
         hint.setWordWrap(True)
         hint.setStyleSheet("color: palette(mid);")
         v.addWidget(hint)
@@ -342,12 +357,26 @@ class Main(QMainWindow):
                                         "Clean transcribed bass lines (octaves, leaps, stray notes)"))
         self.o_clean_bass.setChecked(True)
         f.addRow(T("Basse :", "Bass:"), self.o_clean_bass)
+        self.o_rhythm = QCheckBox(T("Rythme cohérent : caler les pistes transcrites sur la batterie et sur leurs mesures répétées",
+                                    "Consistent rhythm: align transcribed tracks on the drums and on their repeated bars"))
+        self.o_rhythm.setToolTip(T("Déplace d'une double-croche au plus les attaques ambiguës des pistes audio, uniformise "
+                                   "les grattages des accords sur les mesures semblables et comble les petits silences. "
+                                   "Le MIDI n'est jamais modifié.",
+                                   "Moves ambiguous onsets of audio tracks by one 16th at most, makes the chord strumming "
+                                   "the same across similar bars and fills short gaps. MIDI is never changed."))
+        self.o_rhythm.setChecked(True)
+        f.addRow(T("Rythme :", "Rhythm:"), self.o_rhythm)
         self.o_drum_map = QComboBox()
-        for p in sorted(glob.glob(os.path.join(HERE, "drum_maps", "*.json"))):
-            self.o_drum_map.addItem(os.path.splitext(os.path.basename(p))[0], p)
-        self.o_drum_map.addItem(T("Autre fichier…", "Other file…"), None)
+        self.fill_drum_maps()
         self.o_drum_map.activated.connect(self._drum_map_other)
-        f.addRow(T("Table batterie MIDI :", "MIDI drum map:"), self.o_drum_map)
+        edit = QPushButton(T("Modifier…", "Edit…"))
+        edit.setToolTip(T("Voir les notes jouées par la batterie MIDI et choisir le son Guitar Pro de chacune",
+                          "See the notes played by the MIDI drums and choose the Guitar Pro sound of each"))
+        edit.clicked.connect(self.edit_drum_map)
+        row = QHBoxLayout()
+        row.addWidget(self.o_drum_map, 1)
+        row.addWidget(edit)
+        f.addRow(T("Table batterie MIDI :", "MIDI drum map:"), row)
         self.o_backing_name = QLineEdit()
         self.o_backing_name.setPlaceholderText(T("par défaut : noms des pistes cochées « Audio .gp »",
                                                  "default: names of the tracks ticked Audio .gp"))
@@ -383,14 +412,51 @@ class Main(QMainWindow):
         if p:
             self.o_dir.setText(p)
 
+    def fill_drum_maps(self, select=None):
+        """Drum map choices: automatic, the user's and built-in maps, another file."""
+        c = self.o_drum_map
+        cur = select or c.currentData() or "auto"
+        c.clear()
+        c.addItem(T("Automatique (selon le plugin de batterie)", "Automatic (from the drum plugin)"), "auto")
+        for name, p, _ in drummap.available():
+            c.addItem(name, p)
+        if cur != "auto" and c.findData(cur) < 0 and os.path.exists(cur):
+            c.addItem(os.path.basename(cur), cur)
+        c.addItem(T("Autre fichier…", "Other file…"), None)
+        c.setCurrentIndex(max(c.findData(cur), 0))
+
     def _drum_map_other(self, k):
         if self.o_drum_map.itemData(k) is None:
-            p, _ = QFileDialog.getOpenFileName(self, T("Table batterie", "Drum map"), HERE, "JSON (*.json)")
+            p, _ = QFileDialog.getOpenFileName(self, T("Table batterie", "Drum map"), drummap.user_dir(), "JSON (*.json)")
             if p:
                 self.o_drum_map.insertItem(k, os.path.basename(p), p)
                 self.o_drum_map.setCurrentIndex(k)
             else:
                 self.o_drum_map.setCurrentIndex(0)
+
+    def drum_tracks(self):
+        """MIDI drum tracks shown in the drum map editor: the checked ones, else all of the project."""
+        trs = self.P.tracks
+
+        def is_drums(t, role):
+            return track_type(trs, t) == "midi" and (role or auto_kind(trs, t)) == "drums"
+        sel = [trs[i] for i, role, _ in self.selection() if is_drums(trs[i], role)]
+        return sel or [t for t in trs if is_drums(t, self.role_of(t["index"]))]
+
+    def edit_drum_map(self):
+        if not self.P:
+            QMessageBox.information(self, "daw2score", T("Ouvre d'abord un projet.", "Open a project first."))
+            return
+        trs = self.drum_tracks()
+        if not trs:
+            QMessageBox.information(self, "daw2score", T("Ce projet n'a pas de piste de batterie MIDI.",
+                                                         "This project has no MIDI drum track."))
+            return
+        project_fx = " | ".join(t["fx"] for t in self.P.tracks)
+        base = drummap.resolve(self.o_drum_map.currentData(), trs[0]["fx"], project_fx)
+        d = DrumMapEditor(self, trs, base)
+        if d.exec() == QDialog.Accepted and d.saved:
+            self.fill_drum_maps(d.saved)
 
     def load(self, path):
         if self.job:
@@ -424,6 +490,19 @@ class Main(QMainWindow):
         self.load_settings()
         self._set_enabled(True)
         self.note(T("projet chargé : ", "project loaded: ") + os.path.abspath(path))
+        self.suspect = tempo_suspect(P)
+        if self.suspect:
+            msg = T("Attention : projet audio au tempo par défaut (120 BPM). Si le morceau a été enregistré à un autre "
+                    "tempo, rien ne tombera en mesure : onglet Tempo, « Détecter maintenant » ou saisis le vrai tempo.",
+                    "Warning: audio project at the default tempo (120 BPM). If the song was recorded at another tempo, "
+                    "nothing will line up with the bars: Tempo tab, Detect now or type the real tempo.")
+            self.note(msg)
+            self.t_note.setText(msg)
+            self.t_note.setStyleSheet("color: #c0392b;")
+        else:
+            self.t_note.setText(T("Enregistrement fait au clic mais projet resté à 120 BPM : détecte ou saisis le vrai tempo.",
+                                  "Recorded to a click but the project stayed at 120 BPM? Detect or type the real tempo."))
+            self.t_note.setStyleSheet("color: palette(mid);")
 
     def _fill_tree(self):
         self.tree.blockSignals(True)
@@ -477,6 +556,17 @@ class Main(QMainWindow):
                 for k in range(it.childCount()):
                     self._check_recursive(it.child(k), it.checkState(COL_TRACK))
             self.tree.blockSignals(False)
+        elif col == COL_HARM and it.checkState(COL_HARM) == Qt.Checked:
+            # "Chords" ticked on a guitar left on its automatic role: the user wants a chord tab, which only
+            # the Guitar (chords) role writes (otherwise the chords are detected but the guitar is
+            # transcribed note by note)
+            idx = it.data(COL_TRACK, Qt.UserRole)
+            t = self.P.tracks[idx]
+            combo = self.tree.itemWidget(it, COL_ROLE)
+            if combo and combo.currentData() is None and auto_kind(self.P.tracks, t).startswith("gtr"):
+                combo.setCurrentIndex(combo.findData("chords"))
+                self.note(T(f"« {t['name']} » passe en rôle Guitare (accords) : sa tab sera écrite en accords.",
+                            f"\"{t['name']}\" set to the Guitar (chords) role: its tab will be written as chords."))
 
     def _is_drum_folder(self, it):
         return track_type(self.P.tracks, self.P.tracks[it.data(COL_TRACK, Qt.UserRole)]) == "drum_folder"
@@ -531,7 +621,7 @@ class Main(QMainWindow):
             "sections_custom": self.s_custom.isChecked(), "sections": self.sections_table(),
             "out_dir": self.o_dir.text(), "out_name": self.o_name.text(),
             "formats": [e for e, c in self.o_formats.items() if c.isChecked()],
-            "clean_bass": self.o_clean_bass.isChecked(),
+            "clean_bass": self.o_clean_bass.isChecked(), "rhythm": self.o_rhythm.isChecked(),
             "drum_map": self.o_drum_map.currentData(), "backing_name": self.o_backing_name.text(),
         }
 
@@ -591,9 +681,8 @@ class Main(QMainWindow):
         for e, c in self.o_formats.items():
             c.setChecked(e in s.get("formats", [".gp"]))
         self.o_clean_bass.setChecked(s.get("clean_bass", True))
-        k = self.o_drum_map.findData(s.get("drum_map"))
-        if k >= 0:
-            self.o_drum_map.setCurrentIndex(k)
+        self.o_rhythm.setChecked(s.get("rhythm", True))
+        self.fill_drum_maps(s.get("drum_map") or "auto")
         self.o_backing_name.setText(s.get("backing_name", ""))
 
     def closeEvent(self, e):
@@ -735,6 +824,13 @@ class Main(QMainWindow):
         harmony_idxs = [t["index"] for t in self.P.tracks
                         if self.items[t["index"]].data(COL_HARM, Qt.CheckStateRole) is not None
                         and self.items[t["index"]].checkState(COL_HARM) == Qt.Checked]
+        if harmony_idxs and not chords:
+            raise ValueError(T("Des pistes sont cochées dans la colonne « Accords », mais aucune piste exportée n'a le "
+                               "rôle Guitare (accords) : les accords seraient détectés sans être écrits. Choisis ce "
+                               "rôle (colonne Rôle) pour la guitare à écrire en accords, ou décoche « Accords ».",
+                               "Some tracks are ticked in the Chords column, but no exported track has the Guitar "
+                               "(chords) role: the chords would be detected but not written. Choose that role (Role "
+                               "column) for the guitar to write as chords, or untick Chords."))
         backing = []
         for t in self.P.tracks:
             it = self.items[t["index"]]
@@ -762,7 +858,7 @@ class Main(QMainWindow):
                                "The sections table is empty: add sections or use the project markers."))
         return dict(proj_path=self.path_edit.text(), outs=outs, groups=list(groups.items()),
                     chord_specs=list(chords.items()), harmony_idxs=harmony_idxs or None, tempo=tempo,
-                    sections=sections, clean_bass=self.o_clean_bass.isChecked(),
+                    sections=sections, clean_bass=self.o_clean_bass.isChecked(), rhythm=self.o_rhythm.isChecked(),
                     drum_map=self.o_drum_map.currentData(), roles=roles, backing=backing or None,
                     backing_name=self.o_backing_name.text().strip() or None,
                     force=self.o_force.isChecked())
@@ -780,6 +876,24 @@ class Main(QMainWindow):
                                     + "\n\n" + T("Les remplacer ?", "Replace them?")) != QMessageBox.Yes:
                 return
             args["force"] = True
+        if getattr(self, "suspect", False) and self.t_group.checkedId() == 0:
+            box = QMessageBox(self)
+            box.setWindowTitle("daw2score")
+            box.setIcon(QMessageBox.Warning)
+            box.setText(T("Ce projet audio est au tempo par défaut de REAPER (120 BPM). Si le morceau a été enregistré "
+                          "à un autre tempo, les notes ne tomberont pas en mesure.",
+                          "This audio project is at REAPER's default tempo (120 BPM). If the song was recorded at "
+                          "another tempo, the notes will not line up with the bars."))
+            detect = box.addButton(T("Détecter le tempo", "Detect the tempo"), QMessageBox.AcceptRole)
+            keep = box.addButton(T("Garder 120 BPM", "Keep 120 BPM"), QMessageBox.DestructiveRole)
+            box.addButton(T("Annuler", "Cancel"), QMessageBox.RejectRole)
+            box.setDefaultButton(detect)
+            box.exec()
+            if box.clickedButton() is detect:
+                self.t_auto.setChecked(True)
+                args["tempo"] = "auto"
+            elif box.clickedButton() is not keep:
+                return
         self.save_settings()
         self.note("\n=== export ===")
         self.start(lambda: exporter.export(**args), self._export_done, T("Export en cours…", "Exporting…"))
@@ -853,6 +967,110 @@ class Main(QMainWindow):
 
 
 # ---------------------------------------------------------------- about, updates, log file
+class DrumMapEditor(QDialog):
+    """Notes played by the MIDI drum tracks -> Guitar Pro sound, saved as a map in drummap.user_dir()."""
+
+    def __init__(self, parent, trs, base):
+        super().__init__(parent)
+        import build_gp
+        self.setWindowTitle(T("Table batterie MIDI", "MIDI drum map"))
+        self.resize(580, 640)
+        self.saved = None
+        self.base = base
+        j = drummap.read(base)
+        self.mapping = drummap.load(base)
+        counts = {}
+        for t in trs:
+            for n in build_gp.midi_notes(t["items"], 120.0):
+                counts[n["pitch"]] = counts.get(n["pitch"], 0) + 1
+        names = ", ".join(t["name"] for t in trs)
+        start = j.get("name") or os.path.basename(base)
+        lay = QVBoxLayout(self)
+        intro = QLabel(T(f"Pistes : {names}. Table de départ : {start}.\n"
+                         "Choisis le son Guitar Pro de chaque note jouée (numéro MIDI, puis nom avec 60 = C3 comme dans "
+                         "la plupart des plugins de batterie ; REAPER affiche 60 = C4 par défaut). La doc de ton plugin "
+                         "indique ce que joue chaque note. "
+                         "En rouge : notes inconnues, écrites en caisse claire si tu ne choisis rien.",
+                         f"Tracks: {names}. Starting map: {start}.\n"
+                         "Choose the Guitar Pro sound of each note played (MIDI number, then name with 60 = C3 as in "
+                         "most drum plugins; REAPER shows 60 = C4 by default). Your plugin's manual tells what each "
+                         "note plays. "
+                         "In red: unknown notes, written as snare unless you choose a sound."))
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        self.table = QTableWidget(len(counts), 3)
+        self.table.setHorizontalHeaderLabels([T("Note", "Note"), T("Coups", "Hits"), T("Son Guitar Pro", "Guitar Pro sound")])
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.combos, self.unknown = {}, set()
+        for r, p in enumerate(sorted(counts)):
+            for col, txt in ((0, f"{p}  {drummap.note_name(p)}"), (1, str(counts[p]))):
+                it = QTableWidgetItem(txt)
+                it.setFlags(Qt.ItemIsEnabled)
+                self.table.setItem(r, col, it)
+            c = QComboBox()
+            c.addItem(T("— ignorer cette note —", "— drop this note —"), drummap.DROP)
+            for sid, name in sorted(drummap.SOUNDS.items(), key=lambda kv: kv[1].lower()):
+                c.addItem(f"{name}  ({sid})", sid)
+            k = c.findData(self.mapping.get(p, p))
+            if k < 0:
+                k = c.findData(38)
+                self.unknown.add(p)
+                for col in (0, 1):
+                    self.table.item(r, col).setForeground(Qt.red)
+            c.setCurrentIndex(k)
+            self.table.setCellWidget(r, 2, c)
+            self.combos[p] = c
+        lay.addWidget(self.table, 1)
+        f = QFormLayout()
+        own = os.path.normcase(os.path.dirname(os.path.abspath(base))) == os.path.normcase(os.path.abspath(drummap.user_dir()))
+        self.name = QLineEdit(start if own else start + T(" (perso)", " (custom)"))
+        f.addRow(T("Nom :", "Name:"), self.name)
+        self.plugins = QLineEdit(", ".join(j.get("plugins", [])))
+        self.plugins.setPlaceholderText(T("ex. Addictive Drums", "e.g. Addictive Drums"))
+        self.plugins.setToolTip(T("En mode automatique, cette table est choisie quand le nom d'un plugin du projet "
+                                  "contient un de ces mots (séparés par des virgules)",
+                                  "In automatic mode, this map is chosen when a plugin name in the project contains "
+                                  "one of these words (comma-separated)"))
+        f.addRow(T("Plugins (choix auto) :", "Plugins (auto choice):"), self.plugins)
+        lay.addLayout(f)
+        bb = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Save).setText(T("Enregistrer", "Save"))
+        bb.button(QDialogButtonBox.Cancel).setText(T("Annuler", "Cancel"))
+        bb.accepted.connect(self.save)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def save(self):
+        name = self.name.text().strip()
+        if not name:
+            QMessageBox.information(self, "daw2score", T("Donne un nom à la table.", "Give the map a name."))
+            return
+        slug = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in name).strip("_") or "drum_map"
+        path = os.path.join(drummap.user_dir(), slug + ".json")
+        if os.path.exists(path) and os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(self.base)):
+            if QMessageBox.question(self, "daw2score", T(f"La table « {name} » existe déjà. La remplacer ?",
+                                                         f"The map \"{name}\" already exists. Replace it?")) != QMessageBox.Yes:
+                return
+        mapping = dict(self.mapping)
+        for p, c in self.combos.items():
+            v = c.currentData()
+            if p in self.unknown and v == 38:
+                continue  # left as is: stays unknown (and reported) instead of becoming a snare on purpose
+            if v == p:
+                mapping.pop(p, None)  # the note already is that sound
+            else:
+                mapping[p] = v
+        plugins = [w.strip() for w in self.plugins.text().split(",") if w.strip()]
+        try:
+            drummap.save(path, name, plugins, mapping)
+        except OSError as e:
+            QMessageBox.warning(self, "daw2score", str(e))
+            return
+        self.saved = path
+        self.accept()
+
+
 def version_tuple(v):
     return tuple(int(x) for x in v.lstrip("vV").split("-")[0].split(".") if x.isdigit())
 

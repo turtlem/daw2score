@@ -1,0 +1,6 @@
+{
+  "name": "General MIDI",
+  "plugins": [],
+  "_about": "Identity map: the plugin already plays General MIDI drum notes (36 kick, 38 snare, 42/44/46 hi-hat, 49/57 crashes, 51/53 ride...). Used when no other map names the track's plugin.",
+  "map": {}
+}

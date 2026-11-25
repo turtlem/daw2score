@@ -6,19 +6,28 @@ import collections, json, os, sys
 import guitarpro as gp
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import project, transcribe
+import project, transcribe, drummap, rhythm
 
 SLOTS_PER_QN = 4  # 16th-note grid
 XML_EXT = (".musicxml", ".xml", ".mxl")
 MAX_DRUM_SLOTS = 8
 
-DEFAULT_DRUM_MAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "drum_maps", "ezdrummer3.json")
 
 
-def load_drum_map(path=None):
-    """Drum-plugin note -> GM note, from a drum_maps/*.json file (see ezdrummer3.json)."""
-    with open(path or DEFAULT_DRUM_MAP, encoding="utf-8") as f:
-        return {int(k): int(v["gm"]) for k, v in json.load(f)["map"].items()}
+def map_drums(notes, mapping, label, unknown=None):
+    """Plugin notes -> drum sounds (drummap.SOUNDS) in place; dropped notes removed. Notes that are
+    neither in the map nor a known sound are counted in `unknown` ({note: count})."""
+    out = []
+    for n in notes:
+        p = n["pitch"]
+        s = mapping.get(p, p)
+        if s == drummap.DROP:
+            continue
+        if p not in mapping and p not in drummap.SOUNDS and unknown is not None:
+            unknown[p] = unknown.get(p, 0) + 1
+        n["pitch"] = s
+        out.append(n)
+    return out
 
 TUNINGS = {
     "bass4": [43, 38, 33, 28], "bass5": [43, 38, 33, 28, 23],
@@ -92,9 +101,85 @@ def audio_notes(tdir, idx, bpm):
         return None, None
     d = json.load(open(p, encoding="utf-8"))
     q = bpm / 60.0
-    notes = [{"start": n["start"] * q, "end": n["end"] * q, "pitch": n["pitch"],
+    notes = [{"start": n["start"] * q, "end": n["end"] * q, "pitch": n["pitch"], "audio": True,
               "vel": max(30, min(127, int(40 + n["amp"] * 120)))} for n in d["notes"]]
     return notes, d["profile"]
+
+
+# ---------------------------------------------------------------- rhythmic consistency
+DRUM_PIECE = {35: "kick", 36: "kick", 37: "snare", 38: "snare", 40: "snare", 91: "snare",
+              42: "hihat", 44: "hihat", 46: "hihat", 92: "hihat"}
+
+
+class RhythmFix:
+    """rhythm.py on the transcribed tracks of build_gp.run's specs, in two steps around the bass cleanup:
+    before() puts the audio drums on their own repeated patterns (per piece) and sends ambiguous onsets
+    of the other audio tracks to the side of a drum hit (it needs the unquantized positions); after()
+    applies the repetition rule and fills short gaps on the other audio tracks as they will be written
+    (cleaned basses included). MIDI is left as played."""
+
+    def __init__(self, specs, info):
+        S = SLOTS_PER_QN
+        end = max(n["end"] for _, _, ns, _ in specs for n in ns) + 0.01
+        self.bars = [(m["s0"], m["s1"]) for m in build_measures(info, end)]
+        self.audio = [k for k, (_, _, ns, _) in enumerate(specs) if ns and ns[0].get("audio")]
+        self.stats = {k: {"anchored": 0, "repeated": 0, "legato": 0, "before": None} for k in self.audio}
+        self.S = S
+
+    def _set(self, notes, slots, ends=None):
+        for k, (n, s) in enumerate(zip(notes, slots)):
+            d = s / self.S - n["start"]
+            n["start"] = s / self.S
+            n["end"] = ends[k] / self.S if ends else max(n["end"] + d, n["start"] + 0.5 / self.S)
+
+    def before(self, specs):
+        S = self.S
+        for k in self.audio:
+            name, kind, notes, is_drum = specs[k]
+            xs = [n["start"] * S for n in notes]
+            self.stats[k]["before"] = rhythm.consistency(_by_bar([round(x) for x in xs], self.bars))
+            if is_drum:
+                slots = [round(x) for x in xs]
+                self.stats[k]["repeated"] += rhythm.repeat(xs, slots, self.bars,
+                                                           [DRUM_PIECE.get(n["pitch"], n["pitch"]) for n in notes])
+                self._set(notes, slots)
+        anchors = {round(n["start"] * S) for _, _, ns, d in specs if d for n in ns}
+        for k in self.audio:
+            name, kind, notes, is_drum = specs[k]
+            if not is_drum:
+                xs = [n["start"] * S for n in notes]
+                for n, x in zip(notes, xs):
+                    n["x"] = x
+                slots, self.stats[k]["anchored"] = rhythm.anchor(xs, anchors)
+                self._set(notes, slots)
+
+    def after(self, specs):
+        S = self.S
+        for k in self.audio:
+            name, kind, notes, is_drum = specs[k]
+            st = self.stats[k]
+            if not is_drum:
+                slots = [round(n["start"] * S) for n in notes]
+                xs = [n.get("x", s) for n, s in zip(notes, slots)]
+                st["repeated"] += rhythm.repeat(xs, slots, self.bars)
+                ends = [max(s + 1, round(n["end"] * S)) for n, s in zip(notes, slots)]
+                st["legato"] = rhythm.legato(slots, ends)
+                self._set(notes, slots, ends)
+            c1 = rhythm.consistency(_by_bar([round(n["start"] * S) for n in notes], self.bars))
+            rep = f", bars repeating {st['before']:.2f} -> {c1:.2f}" if st["before"] is not None and c1 is not None else ""
+            print(f"rhythm {name!r}: {st['anchored']} onsets moved to the drums, {st['repeated']} to match "
+                  f"repeated bars, {st['legato']} gaps filled{rep}")
+
+
+def _by_bar(slots, bars):
+    out = [set() for _ in bars]
+    k = 0
+    for s in sorted(slots):
+        while k < len(bars) and s >= bars[k][1]:
+            k += 1
+        if k < len(bars) and s >= bars[k][0]:
+            out[k].add(s - bars[k][0])
+    return out
 
 
 # ---------------------------------------------------------------- reduction to chords on the grid
@@ -277,7 +362,7 @@ def main():
 
 
 def run(proj_path, tdir, out_path, sel, drum_map=None, tempo=None, sections=None, groups=None,
-        chord_tracks=None, chord_labels=None, clean_bass=False, roles=None):
+        chord_tracks=None, chord_labels=None, clean_bass=False, roles=None, gp7_outs=(), rhythm_fix=True):
     """out_path: a .gp5 or MusicXML (.musicxml/.xml/.mxl) path, or a list of them.
     sel: track indices (folders expanded). groups: [(name, [indices])] each written as ONE track from
     its tracks' MIDI or cached transcriptions (a drum folder transcribed by drums_audio.py is a group
@@ -286,8 +371,11 @@ def run(proj_path, tdir, out_path, sel, drum_map=None, tempo=None, sections=None
     the project kept REAPER's default tempo). sections: {bar number (1-based): name}, replacing the
     project markers. chord_tracks: [(name, events from harmony.chord_events)] written as strummed
     chords with chord names. clean_bass: run bass_fix.fix on bass tracks (chord_labels = per-beat chord
-    names from harmony.detect, used to judge passing notes)."""
-    drum_to_gm = load_drum_map(drum_map)
+    names from harmony.detect, used to judge passing notes). drum_map: a drum_maps JSON for every MIDI
+    drum track, or None/"auto" = chosen per track from its plugins (drummap.auto). gp7_outs: outputs
+    that are temporary .gp5 files converted to .gp, which keep the Guitar Pro drum articulations that
+    General MIDI lacks (other outputs get their GM equivalent). rhythm_fix: align the transcribed
+    (audio) parts on the drums and on their own repeated bars before quantizing (rhythm.py)."""
     P = project.load(proj_path)
     info = dict(P.info)
     if tempo:
@@ -299,6 +387,7 @@ def run(proj_path, tdir, out_path, sel, drum_map=None, tempo=None, sections=None
     trs = expand_selection(all_trs, sel)
 
     specs = []  # (name, kind, notes, is_drum)
+    project_fx = " | ".join(t["fx"] for t in all_trs)
     spec_idxs = {}
     roles = roles or {}
 
@@ -309,11 +398,20 @@ def run(proj_path, tdir, out_path, sel, drum_map=None, tempo=None, sections=None
             notes = midi_notes(its, bpm)
             kind = roles.get(t["index"])
             if kind is None:
-                if t.get("drums") or "drum" in t["name"].lower() or "EZdrummer" in t["fx"]:
+                if drummap.is_drum_track(t):
                     kind = "drums"
                 else:  # a MIDI bass / guitar / vocal line (named like one) is fretted, other MIDI = keys
                     kind = transcribe.guess_kind(t["name"])
                     kind = "keys" if kind == "other" else kind
+            if kind == "drums":
+                path = drummap.resolve(drum_map, t["fx"], project_fx)
+                unknown = {}
+                notes = map_drums(notes, drummap.load(path), t["name"], unknown)
+                print(f"drum map for {t['name']!r}: {drummap.read(path).get('name') or os.path.basename(path)}")
+                if unknown:
+                    print(f"WARNING: drum notes of {t['name']!r} missing from the drum map (written as snare in .gp): "
+                          + ", ".join(f"{p} {drummap.note_name(p)} x{c}" for p, c in sorted(unknown.items()))
+                          + ". Choose or edit the drum map (Output tab).")
             return notes, kind
         notes, prof = audio_notes(tdir, t["index"], bpm)
         if not notes:
@@ -351,6 +449,10 @@ def run(proj_path, tdir, out_path, sel, drum_map=None, tempo=None, sections=None
         else:
             print(f'skip [{t["index"]}] {t["name"]}: no notes')
 
+    fix = RhythmFix(specs, info) if rhythm_fix and any(n.get("audio") for _, _, ns, _ in specs for n in ns) else None
+    if fix:
+        fix.before(specs)
+
     if clean_bass:
         import bass_fix
         kicks = {round(n["start"] * SLOTS_PER_QN) for _, _, ns, d in specs if d for n in ns if n["pitch"] in (35, 36)}
@@ -363,6 +465,8 @@ def run(proj_path, tdir, out_path, sel, drum_map=None, tempo=None, sections=None
             fixed, st = bass_fix.fix(notes, buf, t0, bpm, SLOTS_PER_QN, kicks, chord_labels)
             print(f"bass cleanup {name!r}: {len(notes)} -> {len(fixed)} notes {st}")
             specs[k] = (name, kind, fixed, is_drum)
+    if fix:
+        fix.after(specs)
     for name, events in chord_tracks or []:
         specs.append((name, "chords", events, False))
 
@@ -391,9 +495,6 @@ def run(proj_path, tdir, out_path, sel, drum_map=None, tempo=None, sections=None
         names[name] += 1
         tname = name if names[name] == 1 else f"{name} ({names[name]})"
         if is_drum:
-            if kind != "drums_audio":
-                for n in notes:
-                    n["pitch"] = drum_to_gm.get(n["pitch"], n["pitch"])
             track = gp.Track(song, number=n_t + 1, name=tname, isPercussionTrack=True,
                              strings=[gp.GuitarString(i + 1, 0) for i in range(6)],
                              port=1, channel=gp.MidiChannel(channel=9, effectChannel=9, instrument=0))
@@ -436,6 +537,17 @@ def run(proj_path, tdir, out_path, sel, drum_map=None, tempo=None, sections=None
 
     kinds = [r[1] for r in report]
     outs = [out_path] if isinstance(out_path, str) else list(out_path)
+    gp7 = [p for p in outs if p in gp7_outs]
+    if gp7:
+        write_gp5(song, gp7)
+    for tr in song.tracks:  # the other formats only know General MIDI drum notes
+        if tr.isPercussionTrack:
+            for m in tr.measures:
+                for v in m.voices:
+                    for b in v.beats:
+                        for n in b.notes:
+                            n.value = drummap.to_gm(n.value)
+    outs = [p for p in outs if p not in gp7_outs]
     for p in outs:
         if p.lower().endswith(XML_EXT):
             import musicxml

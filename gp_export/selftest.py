@@ -9,7 +9,7 @@ import os, sys, tempfile, time, traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 MODULES = ("project", "exporter", "transcribe", "build_gp", "musicxml", "sections", "tempo", "harmony",
-           "drums_audio", "add_backing", "clean_bass", "bass_fix", "gpif", "dawproject")
+           "drums_audio", "add_backing", "clean_bass", "bass_fix", "gpif", "dawproject", "drummap", "rhythm")
 
 
 def make_stems(d, bpm=120):
