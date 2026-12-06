@@ -1,6 +1,6 @@
 """REAPER project -> Guitar Pro 7/8 (.gp), Guitar Pro 5 (.gp5) or MusicXML, in one command.
 
-usage: export_gp.py <project.rpp | .dawproject | stems folder> <out.gp|.gp5|.musicxml|.mxl> <track> [<track> ...]
+usage: export_gp.py <project.rpp | .dawproject | stems folder> <out.gp|.gp5|.musicxml|.mxl|.pdf> <track> [<track> ...]
                     [--also OUT ...] [--cache DIR] [--force] [--drum-map JSON] [--tempo BPM|auto] [--section BAR=NAME ...]
                     [--chords NAME=trackA+trackB] [--harmony trackA+trackB] [--clean-bass]
 
@@ -83,6 +83,7 @@ def main():
     ap.add_argument("--chords", action="append", metavar="NAME=trackA+trackB", help="chord track (repeatable)")
     ap.add_argument("--harmony", metavar="trackA+trackB", help="tracks used to detect the chords")
     ap.add_argument("--clean-bass", action="store_true", help="clean transcribed bass tracks")
+    ap.add_argument("--lyrics", metavar="TXT", help="lyrics of a .pdf one-pager ([Section] lines place each part)")
     ap.add_argument("--no-rhythm", action="store_true",
                     help="keep transcribed onsets as rounded (no alignment on the drums and repeated bars)")
     a = ap.parse_args()
@@ -111,7 +112,8 @@ def main():
     exporter.export(a.project, [a.out] + a.also, sel=sel, groups=groups, chord_specs=chord_specs,
                     harmony_idxs=harm, tempo=tempo, sections=parse_sections(a.section),
                     clean_bass=a.clean_bass, drum_map=a.drum_map, cache=a.cache, force=a.force,
-                    rhythm=not a.no_rhythm)
+                    rhythm=not a.no_rhythm,
+                    lyrics=open(a.lyrics, encoding="utf-8").read() if a.lyrics else None)
 
 
 if __name__ == "__main__":

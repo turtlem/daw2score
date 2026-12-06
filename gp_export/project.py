@@ -21,6 +21,10 @@ Stems folder layout (export from your DAW, every file starting at the song start
       song.mid          <- optional: each MIDI track becomes a track; gives tempo, time signatures, markers
 
 Audio: wav, flac, aif/aiff, ogg, mp3. Track names are the file names without extension.
+
+A single audio file (a finished song) is separated into stems (separate.py, cached next to it; done
+here when missing, which takes minutes): tracks = the mix + Drums, Bass, Guitar, Vocals, Piano, Other,
+each with a `stem` key (the Demucs source; "mix" for the original).
 """
 import functools, os
 
@@ -41,6 +45,8 @@ class Project:
 def _load(path, mtime):
     if os.path.isdir(path):
         return _load_stems(path)
+    if path.lower().endswith(AUDIO_EXT):
+        return _load_song(path)
     if path.lower().endswith(".dawproject"):
         import dawproject
         return dawproject.load(path)
@@ -127,6 +133,41 @@ def _midi_tracks(f):
         name = inst.name.strip() or (f"{base} {k + 1}" if len(pm.instruments) > 1 else base)
         out.append((name, item, inst.is_drum))
     return out, bpm, changes, ts, markers
+
+
+STEM_TRACKS = (("drums", "Drums"), ("bass", "Bass"), ("guitar", "Guitar"), ("vocals", "Vocals"),
+               ("piano", "Piano"), ("other", "Other"))
+
+
+def is_song(path):
+    return os.path.isfile(path) and path.lower().endswith(AUDIO_EXT)
+
+
+def song_grid_path(path):
+    return os.path.join(os.path.dirname(os.path.abspath(path)), "gp_export_cache",
+                        f"song_{os.path.splitext(os.path.basename(path))[0]}.json")
+
+
+def _load_song(path):
+    """Every track starts at `shift` s (exporter.song_grid: delays the song so that its first downbeat
+    falls on a bar line), saved next to the song."""
+    import json, separate
+    st = separate.stems(path)
+    try:
+        grid = json.load(open(song_grid_path(path), encoding="utf-8"))
+    except (OSError, ValueError):
+        grid = {}
+    shift = float(grid.get("shift", 0.0))
+    tracks = []
+    for src, name in (("mix", "Mix"),) + STEM_TRACKS:
+        f = path if src == "mix" else st.get(src)
+        if f:
+            tracks.append({"index": len(tracks), "name": name, "depth": 0, "is_folder": False,
+                           "items": [dict(_audio_item(f), position=shift)], "fx": "", "drums": None,
+                           "stem": src})
+    info = {"tempo": float(grid.get("bpm", 120.0)), "ts_num": 4, "ts_den": 4, "tempo_points": [], "markers": [],
+            "tempo_source": "song grid" if grid else None, "song_shift": shift}
+    return Project(path, os.path.splitext(os.path.basename(path))[0], tracks, info)
 
 
 def _load_stems(path):

@@ -85,7 +85,13 @@ def features(proj_path, idxs, tempo=None):
 
 def propose(proj_path, idxs, tempo=None):
     """-> {bar number (1-based): label}. tempo: the export's tempo override (None = project tempo map)."""
-    F, lv = features(proj_path, idxs, tempo)
+    return segment(*features(proj_path, idxs, tempo))
+
+
+def segment(F, lv, min_len=MIN_LEN):
+    """Sections from per-bar features F (features x bars) and per-source activity lv (sources x bars,
+    0..1): checkerboard novelty boundaries at least min_len bars apart, segments labelled A, B... by
+    similarity."""
     nb = F.shape[1]
     active = lv.max(0) > 0.25 if len(lv) else np.ones(nb, bool)
     if not active.any():
@@ -100,14 +106,14 @@ def propose(proj_path, idxs, tempo=None):
     nov = np.zeros(nb)
     for i in range(K, nb - K + 1):
         nov[i] = -(S[i - K:i + K, i - K:i + K] * ker).sum()
-    cands = [i for i in range(first + MIN_LEN, last - MIN_LEN + 2)
+    cands = [i for i in range(first + min_len, last - min_len + 2)
              if nov[i] >= nov[max(0, i - 2):i + 3].max() and nov[i] > 0]
     thr = np.percentile(nov[first:last + 1], PCT)
     bounds = [first]
     for i in sorted(cands, key=lambda i: -nov[i]):
         if nov[i] < thr:
             break
-        if all(abs(i - b) >= MIN_LEN for b in bounds):
+        if all(abs(i - b) >= min_len for b in bounds):
             bounds.append(i)
     bounds = sorted(bounds) + [last + 1]
     # label segments by similarity of their mean features

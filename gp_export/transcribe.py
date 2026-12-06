@@ -54,6 +54,20 @@ def resample(x, sr_in, sr_out):
     return soxr.resample(x, sr_in, sr_out)
 
 
+def shift_cached(c, its):
+    """A cached transcription {notes, t0} of a track whose items moved since (a song's grid, see
+    exporter.song_grid): shift the notes. True when changed."""
+    pos = [i["position"] for i in its if i.get("file")]
+    if "t0" not in c or not pos or abs(min(pos) - c["t0"]) < 1e-6:
+        return False
+    d = min(pos) - c["t0"]
+    for n in c["notes"]:
+        n["start"] = round(n["start"] + d, 4)
+        n["end"] = round(n["end"] + d, 4)
+    c["t0"] = min(pos)
+    return True
+
+
 def render(proj_dir, its):
     its = [i for i in its if not i["mute"] and i.get("file")]
     if not its:
@@ -111,8 +125,11 @@ def run(proj_path, out_dir, wanted, roles=None, log=print):
             except (ValueError, KeyError, AttributeError, OSError):
                 same = False
             if same:
+                dirty = shift_cached(c, t["items"])
                 if c["profile"].get("kind") != p["kind"]:  # same settings, new label: keep the notes
                     c["profile"] = p
+                    dirty = True
+                if dirty:
                     json.dump(c, open(jpath, "w", encoding="utf-8"))
                 log(f'[{t["index"]}] {t["name"]}: cached')
                 continue
@@ -131,7 +148,7 @@ def run(proj_path, out_dir, wanted, roles=None, log=print):
         notes = [{"start": float(s) + t0, "end": float(e) + t0, "pitch": int(pi), "amp": float(a)}
                  for s, e, pi, a, *_ in events]
         notes.sort(key=lambda n: (n["start"], n["pitch"]))
-        json.dump({"index": t["index"], "name": t["name"], "profile": p, "notes": notes},
+        json.dump({"index": t["index"], "name": t["name"], "profile": p, "notes": notes, "t0": t0},
                   open(jpath, "w", encoding="utf-8"))
         log(f'[{t["index"]}] {t["name"]}: {len(notes)} notes ({p["kind"]}), '
               f'{sum(1 for i in its if i.get("n_takes", 1) > 1)} multi-take items',)

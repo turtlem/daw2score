@@ -1,8 +1,13 @@
-# daw2score
+# Riffdesk
+
+*Formerly daw2score.*
 
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/vincentmouge)
 
-Turn a [REAPER](https://www.reaper.fm/) project, a [DAWproject](https://github.com/bitwig/dawproject) file (Bitwig Studio, Studio One, Cubase 14+) — or stems and MIDI files exported from any DAW — into a Guitar Pro score (or MusicXML for Finale, MuseScore, Dorico, Sibelius): MIDI tracks become notation, audio tracks are transcribed (pitched instruments with basic-pitch, multitrack drums from the close mics, rhythm guitars as named chords), and the result can be paired with an embedded, synced audio track in Guitar Pro 8.
+Two tools in one app, opened from its home page:
+
+- **Write a score:** turn a finished song (MP3, FLAC, WAV…: separated into instruments first), a [REAPER](https://www.reaper.fm/) project, a [DAWproject](https://github.com/bitwig/dawproject) file (Bitwig Studio, Studio One, Cubase 14+) — or stems and MIDI files exported from any DAW — into a Guitar Pro score (or MusicXML for Finale, MuseScore, Dorico, Sibelius): MIDI tracks become notation, audio tracks are transcribed (pitched instruments with basic-pitch, multitrack drums from the close mics, rhythm guitars as named chords), and the result can be paired with an embedded, synced audio track in Guitar Pro 8.
+- **Play a score:** open any Guitar Pro file (`.gp`, `.gpx`, `.gp5`, `.gp4`, `.gp3`, written with Riffdesk or not) with the song's full audio (MP3, FLAC, WAV…): the tab scrolls in sync with the recording, bar by bar, and the audio can be split into drums, bass, guitar, vocals, piano and other, to mute or lower the instrument you play.
 
 Built and tested on Windows with REAPER 7, Guitar Pro 8.1 and Toontrack EZdrummer 3 / EZkeys 2. macOS builds (Apple Silicon and Intel) are produced and self-tested on GitHub Actions.
 
@@ -23,32 +28,39 @@ Built and tested on Windows with REAPER 7, Guitar Pro 8.1 and Toontrack EZdrumme
 | `gp_export/project.py` | Reads the input: a REAPER `.rpp`, a `.dawproject` or a stems + MIDI folder, into one DAW-independent model. |
 | `gp_export/dawproject.py` | DAWproject reader: tracks and group tracks, audio clips (embedded or external, time-stretched), note clips (loops), markers, time signatures. |
 | `gp_export/inspect_rpp.py` | Prints a project's (or stems folder's) tempo/time-signature map, markers, folder tree and items. |
+| `gp_export/player.py` | Play window (Qt): tab + rhythm view with guitar techniques, cursor following the audio, mixer of the separated instruments. |
+| `gp_export/separate.py` | Splits a recording into 6 stems with [Demucs](https://github.com/facebookresearch/demucs) `htdemucs_6s` exported to ONNX (no PyTorch at run time); stems cached next to the audio. |
+| `gp_export/align.py` | Syncs a score on a recording: onsets + harmony of the stems vs the score, two-pass DTW, per-bar fine-tuning on the attacks. |
+| `gp_export/score.py`, `gp7/dumpscore.mjs` | Reads any Guitar Pro file through alphaTab (bars in playing order, tempo map, notes and techniques). |
+| `gp_export/merge.py` | *Main guitar*: the score's guitar tracks merged bar by bar (a solo wins over the accompaniment, a 7-string part over its 6-string adaptation). |
 
 ## Install
 
-Download the installer from the [Releases](https://github.com/turtlem/daw2score/releases) page. Everything is bundled: Python, the transcription models and Node.js.
+Download the installer from the [Releases](https://github.com/turtlem/daw2score/releases) page. Everything is bundled: Python, the transcription and separation models and Node.js. Installing over daw2score upgrades it: same folder, settings, recent projects and drum maps carried over.
 
 ### Windows 10/11 (64-bit)
 
-Run `daw2score-<version>-setup.exe`. It needs no administrator rights (installs for the current user; choose "all users" in the first dialog if you prefer).
+Run `Riffdesk-<version>-setup.exe`. It needs no administrator rights (installs for the current user; choose "all users" in the first dialog if you prefer).
 
 The installer is not code-signed yet: Windows SmartScreen may show "Windows protected your PC" — click *More info* → *Run anyway*.
 
-- **Start:** daw2score in the Start menu (or drop a project on the window).
-- **From REAPER:** *Actions → Show action list → New action → Load ReaScript…* and pick `reaper\daw2score_export.lua` in the install folder (default `%LOCALAPPDATA%\Programs\daw2score`). The action saves the project if needed and opens the window on it; give it a shortcut or a toolbar button.
-- **Updates:** *?* (top right) → *Check for updates*. Installing a new version over the old one keeps your settings.
-- **Problems:** the log is `%LOCALAPPDATA%\daw2score\daw2score.log` (link in the *?* dialog); attach it to a [GitHub issue](https://github.com/turtlem/daw2score/issues). `daw2score.exe --selftest report.txt` checks an installation end to end.
-- **Uninstall:** Windows *Settings → Apps*. Settings and the log in `%LOCALAPPDATA%\daw2score` are kept.
+- **Start:** Riffdesk in the Start menu: the home page offers *Write a score* and *Play a score* (a project or a Guitar Pro file dropped on it opens the right one).
+- **From REAPER:** *Actions → Show action list → New action → Load ReaScript…* and pick `reaper\riffdesk_export.lua` in the install folder (default `%LOCALAPPDATA%\Programs\Riffdesk`; an upgraded daw2score keeps `...\Programs\daw2score`, and actions made with `daw2score_export.lua` keep working). The action saves the project if needed and opens the score writer on it; give it a shortcut or a toolbar button.
+- **Edit in Guitar Pro:** *Edit in Guitar Pro* (song panel in Playlists, or the player's toolbar) opens the score in Guitar Pro. Fix notes, chords, sections or lyrics there and save: Riffdesk reads the file again and it becomes the reference for the song (song sheet, lyrics, player, band sync). Lyrics are the texts above the beats of the vocal track (where *Lyrics… › From the audio* writes them). If you add or remove bars, sync the score to the audio again.
+- **Appearance:** dark by default; the menu next to the language on the home page switches to light or to the system's setting. Scores always stay white.
+- **Updates:** at launch Riffdesk checks (at most once a day) whether a newer version is published; if so, a bar at the top of the window offers *Update*: the installer is downloaded, checked and run, and Riffdesk restarts in the new version with your settings, library and account (on macOS the disk image opens: drag the app to Applications). *Later* hides it until the next launch; *?* → *Check for updates* checks right away. Updating is never required to use Riffdesk, except to sync playlists with a band whose server asks for a newer version.
+- **Problems:** the log is `%LOCALAPPDATA%\Riffdesk\riffdesk.log` (link in the *?* dialog); attach it to a [GitHub issue](https://github.com/turtlem/daw2score/issues). `Riffdesk.exe --selftest report.txt` checks an installation end to end.
+- **Uninstall:** Windows *Settings → Apps*. Settings, the log and caches in `%LOCALAPPDATA%\Riffdesk` are kept.
 
 ### macOS 12+ (Apple Silicon or Intel)
 
-Open `daw2score-<version>-macos-arm64.dmg` (M1/M2/M3/M4… Macs) or `-macos-x86_64.dmg` (Intel Macs) and drag `daw2score.app` onto *Applications*.
+Open `Riffdesk-<version>-macos-arm64.dmg` (M1/M2/M3/M4… Macs) or `-macos-x86_64.dmg` (Intel Macs) and drag `Riffdesk.app` onto *Applications*.
 
 The app is not notarized by Apple yet. On the first launch macOS refuses to open it: go to *System Settings → Privacy & Security* and click *Open Anyway* (macOS 15+), or right-click the app → *Open* (macOS 14 and earlier). Only once.
 
-- **From REAPER:** *Actions → Show action list → New action → Load ReaScript…* and pick `daw2score_export.lua` from the disk image (copy it somewhere first, e.g. REAPER's `Scripts` folder). It finds the app in `/Applications` or `~/Applications`.
-- You can also drop a `.rpp`, a `.dawproject` or a stems folder on the app's Dock icon.
-- **Log:** `~/Library/Application Support/daw2score/daw2score.log`. **Uninstall:** move the app to the Bin.
+- **From REAPER:** *Actions → Show action list → New action → Load ReaScript…* and pick `riffdesk_export.lua` from the disk image (copy it somewhere first, e.g. REAPER's `Scripts` folder). It finds the app in `/Applications` or `~/Applications`.
+- You can also drop a `.rpp`, a `.dawproject`, a stems folder or a Guitar Pro file on the app's Dock icon.
+- **Log:** `~/Library/Application Support/Riffdesk/riffdesk.log`. **Uninstall:** move the app to the Bin.
 
 ## Install from source (development)
 
@@ -57,8 +69,8 @@ Requires [uv](https://docs.astral.sh/uv/) (`winget install astral-sh.uv`), which
 ```powershell
 git clone <this repo> && cd daw2score
 uv sync
-uv sync --extra gui      # optional: the export window (PySide6)
-uv run python gp_export/selftest.py   # end-to-end check (synthetic song -> .gp + .musicxml)
+uv sync --extra gui      # optional: the windows (PySide6, sounddevice)
+uv run python gp_export/selftest.py   # end-to-end check (synthetic song -> .gp + .musicxml -> read back, separated, synced)
 ```
 
 ### Building the installer
@@ -66,10 +78,10 @@ uv run python gp_export/selftest.py   # end-to-end check (synthetic song -> .gp 
 ```powershell
 winget install JRSoftware.InnoSetup      # once
 uv sync --extra gui
-uv run python packaging/build.py         # -> dist/daw2score-<version>-setup.exe
+uv run python packaging/build.py         # -> dist/Riffdesk-<version>-setup.exe
 ```
 
-`build.py` builds for the platform it runs on: it checks that `gp_export/version.py` and `pyproject.toml` agree, adds a pinned Node.js (downloaded once, SHA-256 checked, retried on network errors) and the third-party licenses, freezes the window with PyInstaller (`packaging/daw2score.spec`: a folder on Windows, `daw2score.app` on macOS), runs the self-test on the built app, then compiles `packaging/daw2score.iss` (Windows) or makes a `.dmg` (macOS, `hdiutil`).
+`build.py` builds for the platform it runs on: it checks that `gp_export/version.py` and `pyproject.toml` agree, adds a pinned Node.js (downloaded once, SHA-256 checked, retried on network errors), the separation model (exported once from Demucs with `packaging/export_demucs.py` in a throwaway PyTorch environment when `gp_export/models` lacks it; it is not committed) and the third-party licenses, freezes the app with PyInstaller (`packaging/riffdesk.spec`: a folder on Windows, `Riffdesk.app` on macOS), runs the self-test on the built app, then compiles `packaging/riffdesk.iss` (Windows) or makes a `.dmg` (macOS, `hdiutil`).
 
 The GitHub Actions workflow `.github/workflows/build.yml` runs it on Windows, macOS arm64 and macOS Intel (manually from the *Actions* tab, or on a tag). To release: bump the version in both files, add a `CHANGELOG.md` entry, commit, then `git tag vX.Y.Z && git push --tags`: the workflow builds the three installers and attaches them to a **draft** release with the changelog section as notes; check it and publish it (the window's update check reads the latest published release).
 
@@ -83,9 +95,46 @@ Drop a REAPER project, a `.dawproject` or a stems folder on the window, then:
 
 - **Pistes (tracks):** tick the tracks to export and pick their role (drums, bass, distorted / clean / lead guitar, guitar as chords, vocals, keys; *Auto* guesses it from the name). Tracks given the same score name are merged into one score track (e.g. a lead vocal split over several tracks). A folder of drum mics exports as one drum track. *Audio .gp* = mixed into the Guitar Pro 8 audio track; *Accords* = listened to when detecting the chords.
 - **Tempo et sections:** project tempo, a typed one, or detection from the drums; sections from the project markers, typed by bar, or proposed automatically from the tracks (changes in levels and harmony; repeated parts get the same letter) and then renamed.
+- **One-pager:** tick the *One-pager PDF* format for a one-page A4 PDF: structure, chord grid per section (repeats folded), estimated key, and the lyrics you paste with *Lyrics…* (`[Couplet 1]` lines put each part next to its grid). Chords and structure are detected automatically when not given; name your sections (Tempo and sections tab) for real section names.
+- **Récents / Partitions:** the *Recent* menu reopens a project; the *Scores* tab lists the scores written, to open them (double-click), show them in their folder or reopen their project.
 - **Sortie (output):** folder, file name, formats (`.gp`, MusicXML, `.gp5`), bass cleanup, consistent rhythm (transcribed onsets aligned on the drums and on the song's repeated bars, chord strumming kept the same across similar bars; on by default, `--no-rhythm` on the command line), MIDI drum map (automatic, or *Edit…* to choose the Guitar Pro sound of every note your drum plugin plays), audio track name.
 
 The settings are remembered per project (`gp_export_cache/gui_<project>.json` next to the project). The window runs the same export as `export_gp.py` (`exporter.py`). It is in English or French (system language by default, switch in the top-right corner).
+
+## Playlists
+
+From the home page (*Playlists*): a library of songs, organised in playlists (a song can be in several). Each song gathers:
+
+- its **audio** (MP3, FLAC, WAV…): playback, instrument separation, sync;
+- its **multitrack** (REAPER project, `.dawproject` or stems folder), to write the score from the real tracks: *Write from the multitrack…* opens the score writer on it, and the score exported there is attached to the song;
+- its **score** (any Guitar Pro file), or one made by *Generate from the audio* (drums, bass, chord chart, the song embedded as the audio track, written next to the audio).
+
+**Sharing with the band:** *Share the playlist…* writes one `.riffdesk` file with every song's score, audio (MP3 by default, about 6 MB per song) and sync, optionally the separated instruments (heavy; otherwise each member separates them in the app). Multitrack projects are not included. A member who installed Riffdesk double-clicks the file (or *Open a playlist…*, or drops it on the window): the songs are copied to `Documents\Riffdesk\<playlist>` and the playlist appears, ready to play in sync. Opening a newer export of the same playlist updates it.
+
+**Multitrack + recording:** a single *Write the score* button uses the multitrack when the song has one (a source choice, *from the multitrack* / *from the audio alone*, appears when it has both). From the multitrack, it writes the notes from the tracks and then puts the song's recording (the master) in the score as its audio track, placed exactly (the offset between the project and the master is measured, not guessed), with the player's sync saved. If the recording is another edit of the song, the automatic sync is used instead.
+
+**Song sheets:** *Song sheet (PDF)* makes a printable page from the song's score: structure, chord chart and the lyrics (*Lyrics…*; a line `[Section name]` puts a part next to its section). *Playlist sheets…* makes one PDF with a page per song, in playlist order, to print or send. The sections and chords come from the score (its markers and chord names; when it has none, they are proposed from its notes: check them by ear). The lyrics travel with shared playlists.
+
+**Lyrics from the audio:** *Lyrics…* › *From the audio* recognizes the lyrics on the vocals (the multitrack's vocal tracks when the score was written from it, else the vocals separated from the song) or, if you typed the text, places your text in time on the vocals. Each line then appears in its section on the song sheet and above the beat where it is sung in the `.gp` score (on the vocal track). Recognition runs on your computer with Whisper; the first time, its model (about 460 MB) is downloaded once from Hugging Face. Recognized lyrics of sung voices contain mistakes: typing the text gives the best result.
+
+**Bands (online):** with *Account* (home page or Playlists window) you sign in with a code received by email or with Google, create your band and invite the members by email. *Share with the band…* puts a playlist online (scores, MP3s, syncs); *Sync*, which also runs when the Playlists window opens, brings every member the band's playlists and their changes (files in `Documents\Riffdesk\<band>\<playlist>`), then separates the instruments of the new songs in the background. A playlist changed on both sides keeps the band's version and saves yours as "*name* (mine)". It needs a band server: a free Supabase project, set up once with [`supabase/README.md`](supabase/README.md).
+
+The table shows for every song what is there and what is done (audio, multitrack, score, instruments separated, score synced); *Separate the instruments* and *Sync the score to the audio* run in the background, *Play* (or a double-click) opens the player with the song's score and audio. Drop files on the window to add songs, or on a song to attach them to it (an audio and a score with the same name go to the same song). Titles and artists are edited in the table. The library is saved in `%LOCALAPPDATA%\Riffdesk\library.json` (macOS: `~/Library/Application Support/Riffdesk/library.json`); removing a song or a playlist never deletes files.
+
+## Play window
+
+```powershell
+uv run python gp_export/player.py ["song.gp"] ["song.mp3"]
+```
+
+From the home page (*Play a score*), the *Play* button of the *Scores* tab, or *Play the score* after an export:
+
+- **Score… / Audio…:** any Guitar Pro file and the song's audio (MP3, FLAC, WAV, OGG, AIFF). A `.gp` with an embedded audio track (Guitar Pro 8, or written here with *Audio .gp* tracks) plays it directly. The audio chosen for a score is remembered, and the home page lists the recent songs.
+- **Separate instruments:** splits the audio into drums, bass, guitar, vocals, piano and other (Demucs, a few minutes per song on the CPU, once: the stems are kept in `gp_export_cache/stems` next to the audio). Each instrument then has a volume, *M* (mute) and *S* (solo), live.
+- **Sync to audio:** places every bar of the score on the recording (about a minute for a 20-minute song once separated; saved in `gp_export_cache/sync` and reloaded). *Offset* shifts the whole score by hand.
+- **Track:** any track of the score, or *Main guitar* (the guitar tracks merged, a solo taking over the accompaniment; the source track is named where it changes). Tab with rhythm, time signatures, sections, repeats, hammer-ons / pull-offs, slides, bends, vibrato, let ring, palm mute, harmonics, tapping; drums on a five-line staff.
+- **Count-in** (optional, 1 or 2 bars, remembered): metronome clicks before playback starts, in the time signature and tempo (synced if the score is) of the bar it starts from; playback resumes on the beat. From before bar 1, the audio plays under the clicks so they lead into bar 1.
+- Click a bar to jump there, *Space* plays / pauses, *Follow* keeps the cursor in view, *Zoom* resizes the tab.
 
 ## Command line
 
@@ -101,6 +150,12 @@ uv run python gp_export/clean_bass.py "D:\Music\Song\Song.gp" "D:\Music\Song\Son
 # 3. Embed the guitar stem as the audio track
 uv run python gp_export/add_backing.py "D:\Music\Song\Song.gp" "D:\Music\Song\Song.rpp" "Guitars - stem"
 ```
+
+### A finished song (MP3, FLAC, WAV…)
+
+Open the audio file itself (window: *Write a score*, or `export_gp.py song.mp3 out.gp Drums Bass --chords Guitar=Guitar --harmony Guitar+Piano+Other --clean-bass`). It is separated into Mix, Drums, Bass, Guitar, Vocals, Piano and Other (Demucs, once per song, a few minutes); the window then pre-selects the drums, the bass and the guitar as a chord tab, with the original mix as the `.gp` audio track. At export, the tempo and the bar lines are detected from the drums (the downbeat is the beat with the most kicks and crashes and no snare, which works for a backbeat and for half-time) and the song is delayed so that its first downbeat falls on a bar line (saved in `gp_export_cache/song_<name>.json`).
+
+Measured on a band's mastered song (134 BPM, played to a click) against the score made from the same song's multitrack: snare F 0.88, kick 0.78, hi-hat 0.72 (same 16th), toms not detected; bass 69% of notes at the same pitch on the same 16th; chords 83% of bars with the same chord. Limits: 4/4 at a steady tempo only; guitars as notes, vocals and piano are rough drafts (the guitar stem mixes every guitar).
 
 ### Bitwig Studio, Studio One, Cubase 14+: DAWproject
 
@@ -177,9 +232,12 @@ Patterns written inside EZdrummer/EZkeys (their own song track) are not visible 
 - **Everything is quantized to 16th notes** (triplets and flams are simplified).
 - **Constant tempo only.** Time-signature changes are supported, tempo changes are not (recordings must be played to a click).
 - **Drum note map.** Drum plugins play articulations on their own notes (EZdrummer: hi-hat variants 12–26 and 60–64, ride edge on 52…). A drum map turns each plugin note into a Guitar Pro drum sound: a General MIDI note, or one of the Guitar Pro articulations GM lacks (snare rimshot, hi-hat half open, ride edge, cymbal chokes), kept in `.gp` and folded into the closest GM note in `.gp5` and MusicXML. By default the map is chosen from the drum plugin found on the track (or elsewhere in the project, for MIDI sent to a plugin track): `drum_maps/ezdrummer3.json` for Toontrack (EZdrummer, Superior Drummer; inferred from EZdrummer 3's groove database and articulation names, kits can differ), else General MIDI. Notes missing from the map are listed in the log.
-- **Other drum plugins** (Addictive Drums, Steven Slate, GetGood, BFD…): in the window, *Output → MIDI drum map → Edit…* lists the notes your drum tracks play, with how many hits each, unknown ones in red; pick the Guitar Pro sound of each (your plugin's manual or its mapping page tells what each note plays), give the map a name and the plugin's name, and save. Maps are saved in `%LOCALAPPDATA%\daw2score\drum_maps` (macOS: `~/Library/Application Support/daw2score/drum_maps`) and chosen automatically for projects using that plugin. On the command line: `--drum-map my_kit.json`. Maps for more plugins are welcome as contributions.
+- **Other drum plugins** (Addictive Drums, Steven Slate, GetGood, BFD…): in the window, *Output → MIDI drum map → Edit…* lists the notes your drum tracks play, with how many hits each, unknown ones in red; pick the Guitar Pro sound of each (your plugin's manual or its mapping page tells what each note plays), give the map a name and the plugin's name, and save. Maps are saved in `%LOCALAPPDATA%\Riffdesk\drum_maps` (macOS: `~/Library/Application Support/Riffdesk/drum_maps`) and chosen automatically for projects using that plugin. On the command line: `--drum-map my_kit.json`. Maps for more plugins are welcome as contributions.
 - **The Guitar Pro score is built as GP5 first**, which has no notation-only staff: keys and vocals are written on 7-"string" pseudo-instruments; switch them to standard notation in Guitar Pro 8. The MusicXML output writes them as normal staves.
 - **MusicXML:** no key signature is written (accidentals are spelled with sharps or flats from the estimated key); each instrument is a single voice. Validated against the schema and re-imported with alphaTab, not yet opened in Finale or Dorico.
+- **Player sync:** automatic, bar by bar; very repetitive passages (an arpeggio repeated for many bars, a rubato intro) can come out a beat or a bar off. There is no per-bar manual correction yet, only the global offset.
+- **Player display:** tab and rhythm only (no standard notation), one track at a time, no playback speed change or loops yet.
+- **Separation** runs on the CPU: about 0.6× the song's duration on a recent PC; a 23-minute song takes ~14 minutes and 1.2 GB of stems.
 - **Guitar Pro 8 audio track:** the format is undocumented; the layout follows [alphaTab](https://github.com/CoderLine/alphaTab)'s GPIF writer and was verified in Guitar Pro 8.1.4.
 
 ## Optional: drive REAPER from Claude Code
@@ -195,4 +253,4 @@ Then run the bridge script in REAPER (it starts automatically on the next launch
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Dependencies keep their own licenses (basic-pitch: Apache-2.0, PyGuitarPro: LGPL-3.0, alphaTab: MPL-2.0, Qt/PySide6: LGPL-3.0); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for what the installer bundles.
+MIT, see [LICENSE](LICENSE). Dependencies keep their own licenses (basic-pitch: Apache-2.0, Demucs: MIT, PyGuitarPro: LGPL-3.0, alphaTab: MPL-2.0, Qt/PySide6: LGPL-3.0); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for what the installer bundles.

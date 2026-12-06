@@ -4,6 +4,61 @@ Versions follow `MAJOR.MINOR.PATCH` (semantic versioning; 0.x while the project 
 
 ## Unreleased
 
+- **Edit in Guitar Pro:** from a song (Playlists) or in the player, the score opens in Guitar Pro; every save
+  is taken into account and the edited score is the reference: chords and sections of the song sheet, lyrics
+  (the lines above the beats on the vocal track), the player reloads it, and the band gets it at the next sync.
+
+- **Modern dark look** by default (light or system theme in the home page); the scores stay white.
+
+- **Updates at launch:** when a newer version is published, a bar offers to update; one click downloads the
+  installer (checksum verified), installs it and restarts Riffdesk with your settings and library. Not
+  mandatory, except for band sync when the band's server requires a newer version.
+
+- **daw2score becomes Riffdesk**, with a home page and two tools: *Write a score* (the export window) and
+  *Play a score*. Installing over daw2score upgrades it in place (same install folder, the settings, recent
+  projects, written scores and drum maps are copied to the new `Riffdesk` folders; REAPER actions made with
+  `daw2score_export.lua` keep working).
+- **Score from a finished song:** open an MP3/FLAC/WAV in *Write a score*: it is separated into instruments,
+  then drums (kick, snare, hi-hat, crash from the drum stem), cleaned bass and the guitar as a chord tab are
+  written, with the tempo and bar lines detected from the drums and the original mix as the audio track.
+  On a mastered song compared with its multitrack: snare 0.88, kick 0.78, hi-hat 0.72 (F-measure), bass 69% of
+  notes right, chords 83% of bars. 4/4 at a steady tempo.
+- **Playlists:** a song library (audio, multitrack project or stems, score) organised in playlists, with
+  each song's state (separated, synced) and its next steps: write the score from the multitrack (the exported
+  score is attached to the song), generate it from the audio, sync it, play it.
+- **Shared playlists:** *Share the playlist* writes one `.riffdesk` file (scores, audio as MP3, syncs, optionally
+  the separated instruments) that band members open with a double-click: the playlist arrives in their
+  library, every song ready to play in sync; a newer export updates it.
+- **Score from the multitrack, sound of the master:** in Playlists, a song with both a multitrack and its
+  recording gets the score written from the tracks (the most accurate notes) with the master as its audio
+  track, placed to the millisecond by cross-correlation with the project mix and saved as the player's sync.
+  A recording that is another edit falls back to the automatic sync.
+- **Song sheets:** for every song with a score, a printable one-page PDF with the structure, the chord chart
+  and the lyrics (typed in the Playlists window, placed next to their section), and for a whole playlist one
+  PDF with a page per song. Built from the score itself (its sections and chord names, else detected from its
+  notes), so it works with any Guitar Pro file, including the band's; lyrics are shared with the playlist.
+- **Lyrics from the audio:** in *Lyrics…*, *From the audio* recognizes the lyrics on the vocals (the
+  multitrack's vocal tracks, else the song's separated vocals; Whisper on the computer, the model is downloaded
+  once, about 460 MB) or, when you typed the text, syncs your text on the vocals. Every line then goes to the
+  section where it is sung on the song sheet, and above the beat where it starts in the Guitar Pro score.
+- **Bands (online):** an account (email code or Google), bands with email invitations, and playlists shared
+  with the band: *Share with the band…* uploads scores, MP3s and syncs, *Sync* (also when the Playlists window
+  opens) brings every member the band's playlists and their changes, then separates the new songs' instruments
+  in the background. Runs on a Supabase project you own (setup in `supabase/README.md`); nothing is sent until
+  someone signs in and shares.
+- **Score player:** opens any Guitar Pro file (`.gp`/`.gpx`/`.gp5`/`.gp4`/`.gp3`) with the song's audio (MP3, FLAC,
+  WAV…) and scrolls the tab in sync: tab + rhythm, time signatures, sections, repeats, guitar techniques
+  (hammer-on/pull-off, slides, bends, vibrato, let ring, palm mute, harmonics, tapping), drums on a five-line
+  staff, click a bar to jump there. A `.gp` with an embedded audio track plays it directly. Optional count-in
+  (1 or 2 bars of clicks in the time signature and tempo of the starting bar).
+- **Instrument separation** (Demucs `htdemucs_6s`, run with ONNX Runtime, bundled): drums, bass, guitar, vocals,
+  piano and other, each with volume / mute / solo during playback. Stems are cached next to the audio.
+- **Automatic sync** of a score on a recording, bar by bar (onsets and harmony of the stems vs the score, DTW,
+  fine-tuning on the attacks), saved next to the audio; a global offset for manual adjustment.
+- **Main guitar** track in the player: the score's guitar tracks merged bar by bar, a solo winning over the
+  accompaniment and a 7-string part over its 6-string adaptation.
+- *Play* in the *Scores* tab and *Play the score* after an export open the player; the audio chosen for a
+  score is remembered and the home page lists recent projects and songs.
 - Drums in `.gp` files now play and display the right instruments in Guitar Pro 7/8 (kick, snare, hi-hat,
   toms, cymbals were read as bongos, congas, agogos...): the converter wrote General MIDI numbers where
   Guitar Pro expects positions in the drum kit's sound list. `.gp5` and MusicXML were not affected.
@@ -24,6 +79,15 @@ Versions follow `MAJOR.MINOR.PATCH` (semantic versioning; 0.x while the project 
   bars of the same riff move by one 16th, short gaps are filled so one rhythm is written the same way, and
   chord strumming follows one pattern across similar bars. On a multitrack recording, the number of different
   bar rhythms dropped from 108 to 86 for the bass and from 101 to 64 for the chord guitar. MIDI is unchanged.
+- One-pager PDF (`.pdf`, a format like the others): song structure, chord grid per section and lyrics on
+  one A4 page (scaled down to fit; a second page only for very long songs). Chords are always detected (from the
+  Chords sources, else every exported track but drums, vocals and bass; MIDI tracks now work as chord sources
+  too) and the structure comes from the sections typed, else the project markers, else an automatic proposal.
+  Repeated phrases are folded ("×4", pickups found automatically), a section identical to an earlier one says
+  so; lyrics are pasted in the Output tab, `[Section]` lines place each part next to its grid (`--lyrics FILE`
+  on the command line).
+- Export window: *Recent* menu to reopen a project, *Scores* tab listing the scores written (newest first,
+  open / show in folder / open its project), and an *Open the score* button after an export.
 
 ## 0.2.0 — 2026-11-25
 

@@ -82,8 +82,82 @@ def main():
     add(a.score, a.project, a.tracks, name=a.name, out=a.out, replace=a.replace)
 
 
-def add(score, proj_path, track_refs, name=None, out=None, replace=False):
-    """Embed the mix of track_refs (track names or 0-based indices) as the audio track of score."""
+def project_mix(P):
+    """Mono 44.1 kHz render of every audio track of a loaded project (MIDI tracks are silent)."""
+    trs = [t for t in P.tracks if any(i.get("file") and not i["mute"] for i in t["items"])]
+    if not trs:
+        return None
+    end = max(i["position"] + i["length"] for t in trs for i in t["items"] if not i["mute"])
+    mix, _ = render_stereo(P.dir, trs, end)
+    return mix.mean(1)
+
+
+def match_offset(proj_path, audio_path, max_lag=120.0, windows=8, win=10.0):
+    """Where the project's time 0 falls in a recording of the same song (its master): offset in seconds,
+    audio time = project time + offset. Coarse cross-correlation of the whole project mix at 2 kHz, then
+    sample-accurate on `windows` windows of `win` s; they must agree within MAX_SPREAD (else the master
+    is another edit or runs at another speed: None is returned with the reason)."""
+    import soxr
+    from scipy.signal import fftconvolve
+    from separate import load_audio
+    P = project.load(proj_path)
+    m = project_mix(P)
+    if m is None:
+        return None, "no audio track in the project"
+    y = load_audio(audio_path)
+    y = y.mean(0) if y.ndim == 2 else y
+    import separate
+    if separate.SR != SR:
+        y = soxr.resample(y, separate.SR, SR)
+    y = y.astype(np.float32)
+    R = 2000
+    a, b = soxr.resample(m, SR, R), soxr.resample(y, SR, R)
+    c = fftconvolve(b, a[::-1], mode="full")
+    lags = (np.arange(len(c)) - (len(a) - 1)) / R
+    c[np.abs(lags) > max_lag] = 0
+    coarse = lags[int(np.argmax(c))]
+    o = int(round(coarse * SR))
+    lo, hi = max(0, -o), min(len(m), len(y) - o)  # project samples that exist in the audio
+    found = []
+    for k in range(windows):
+        s0 = lo + int((hi - lo - win * SR) * (k + 0.5) / windows)
+        A = m[s0:s0 + int(win * SR)]
+        if s0 < lo or len(A) < win * SR or A @ A < 1e-6:
+            continue
+        best = (-1.0, 0)
+        for d in range(-int(0.03 * SR), int(0.03 * SR) + 1, 4):  # +-30 ms, refined below
+            B = y[s0 + o + d:s0 + o + d + len(A)]
+            if s0 + o + d >= 0 and len(B) == len(A):
+                v = float(A @ B) / float(np.sqrt((A @ A) * (B @ B)) + 1e-12)
+                best = max(best, (v, d))
+        for d in range(best[1] - 4, best[1] + 5):
+            B = y[s0 + o + d:s0 + o + d + len(A)]
+            if s0 + o + d >= 0 and len(B) == len(A):
+                v = float(A @ B) / float(np.sqrt((A @ A) * (B @ B)) + 1e-12)
+                best = max(best, (v, d))
+        if best[0] >= MIN_CORR:
+            found.append(((o + best[1]) / SR, best[0]))
+    if len(found) < 2:
+        return None, f"the recording does not match the project mix ({len(found)} matching windows)"
+    offs = np.array([f[0] for f in found])
+    med = float(np.median(offs))
+    good = offs[np.abs(offs - med) <= AGREE]
+    if len(good) < max(2, (len(found) + 1) // 2):  # most windows must give the same offset
+        return None, (f"the offset changes along the song ({(offs.max() - offs.min()) * 1000:.0f} ms): another "
+                      "edit or speed")
+    off = float(np.mean(good))
+    print(f"master offset {off:+.3f}s (project time 0 -> audio {off:.3f}s), {len(good)}/{windows} windows agree "
+          f"within {(good.max() - good.min()) * 1000:.1f} ms, correlation {np.median([f[1] for f in found]):.2f}")
+    return off, None
+
+
+MIN_CORR = 0.08  # normalized correlation of a 10 s window of the project mix with the master
+AGREE = 0.005    # s, windows within this of the median give the offset
+
+
+def add(score, proj_path, track_refs, name=None, out=None, replace=False, audio_file=None, offset=0.0):
+    """Embed the mix of track_refs (track names or 0-based indices) as the audio track of score; or, with
+    audio_file, that recording (e.g. the master), whose time `offset` is the project's time 0."""
     sc = gpif.Score(score)
     r = sc.root
     if r.find("BackingTrack") is not None and not replace:
@@ -100,15 +174,30 @@ def add(score, proj_path, track_refs, name=None, out=None, replace=False):
                 print(f"using the score tempo {score_bpm:g} BPM (project: {bpm:g})")
             bpm = score_bpm
             break
-    by_name = {t["name"]: t for t in P.tracks}
-    missing = [n for n in track_refs if not isinstance(n, int) and n not in by_name]
-    if missing:
-        sys.exit(f"tracks not found in project: {missing}")
-    tracks = [P.tracks[n] if isinstance(n, int) else by_name[n] for n in track_refs]
     sps = 60.0 / bpm / 4  # seconds per 16th slot
-    end_s = max([sc.bar_slots[-1][1] * sps] + [i["position"] + i["length"] for t in tracks
-                                                for i in t["items"] if not i["mute"]])
-    audio, peak = render_stereo(P.dir, tracks, end_s)
+    if audio_file:
+        from separate import load_audio
+        import separate
+        audio = load_audio(audio_file)
+        audio = (audio if audio.ndim == 2 else np.stack([audio, audio])).T.astype(np.float32)
+        if separate.SR != SR:
+            import soxr
+            audio = soxr.resample(audio, separate.SR, SR).astype(np.float32)
+        if offset < 0:  # the recording starts after bar 1: silence before it
+            audio = np.concatenate([np.zeros((int(round(-offset * SR)), 2), np.float32), audio])
+            offset = 0.0
+        peak = float(np.abs(audio).max())
+        name = name or os.path.splitext(os.path.basename(audio_file))[0]
+    else:
+        by_name = {t["name"]: t for t in P.tracks}
+        missing = [n for n in track_refs if not isinstance(n, int) and n not in by_name]
+        if missing:
+            sys.exit(f"tracks not found in project: {missing}")
+        tracks = [P.tracks[n] if isinstance(n, int) else by_name[n] for n in track_refs]
+        end_s = max([sc.bar_slots[-1][1] * sps] + [i["position"] + i["length"] for t in tracks
+                                                    for i in t["items"] if not i["mute"]])
+        audio, peak = render_stereo(P.dir, tracks, end_s)
+        name = name or " + ".join(t["name"] for t in tracks)
 
     with tempfile.TemporaryDirectory() as td:
         mp3 = os.path.join(td, "mix.mp3")
@@ -124,7 +213,6 @@ def add(score, proj_path, track_refs, name=None, out=None, replace=False):
         if auto.findtext("Type") == "SyncPoint":
             auto.getparent().remove(auto)
 
-    name = name or " + ".join(t["name"] for t in tracks)
     bt = etree.Element("BackingTrack")
     el(bt, "IconId", "21"); el(bt, "Color", "0 0 0")
     el(bt, "Name", name, cdata=True); el(bt, "ShortName", name[:12], cdata=True)
@@ -144,8 +232,9 @@ def add(score, proj_path, track_refs, name=None, out=None, replace=False):
     if autos is None:
         autos = el(r.find("MasterTrack"), "Automations")
     last = len(sc.masterbars) - 1
-    sync_point(autos, 0, 0, bpm, True)
-    sync_point(autos, last, int(round(sc.bar_slots[last][0] * sps * SR)), bpm, False)
+    f0 = int(round(offset * SR))
+    sync_point(autos, 0, f0, bpm, True)
+    sync_point(autos, last, f0 + int(round(sc.bar_slots[last][0] * sps * SR)), bpm, False)
 
     # --- write zip (asset stored uncompressed, other entries untouched)
     if not out:
@@ -172,7 +261,7 @@ def add(score, proj_path, track_refs, name=None, out=None, replace=False):
         dec, dsr = sf.read(io.BytesIO(z.read(ASSET)))
     print(f"audio track {name!r}: {len(audio) / SR:.1f}s rendered (peak {peak:.2f}), mp3 {len(mp3_bytes) / 1e6:.1f} MB, "
           f"decodes to {len(dec) / dsr:.1f}s @ {dsr} Hz")
-    print(f"sync points: bar 1 @ 0, bar {last + 1} @ {sc.bar_slots[last][0] * sps:.3f}s | "
+    print(f"sync points: bar 1 @ {offset:.3f}s, bar {last + 1} @ {offset + sc.bar_slots[last][0] * sps:.3f}s | "
           f"score still has {len(chk.masterbars)} bars, {len(chk.tracks)} tracks")
     print("written:", out)
 

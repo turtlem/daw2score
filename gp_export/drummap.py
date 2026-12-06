@@ -44,11 +44,8 @@ def to_gm(sound):
 
 
 def user_dir():
-    if sys.platform == "darwin":
-        base = os.path.expanduser("~/Library/Application Support/daw2score")
-    else:
-        base = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "daw2score")
-    return os.path.join(base, "drum_maps")
+    import appinfo
+    return os.path.join(appinfo.APP_DIR, "drum_maps")
 
 
 def read(path):
@@ -102,7 +99,7 @@ def save(path, name, plugins, mapping):
     """mapping: {plugin note: sound}."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     j = {"name": name, "plugins": list(plugins),
-         "_about": "Drum map made in daw2score: plugin MIDI note -> drum sound (see gp_export/drummap.py).",
+         "_about": "Drum map made in Riffdesk: plugin MIDI note -> drum sound (see gp_export/drummap.py).",
          "map": {str(k): {"gm": v, "name": SOUNDS.get(v, "dropped" if v == DROP else f"note {v}")}
                  for k, v in sorted(mapping.items())}}
     with open(path, "w", encoding="utf-8") as f:

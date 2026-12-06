@@ -11,3 +11,6 @@ gp_export_cache/
 node_modules/
 build/
 dist/
+gp_export/models/
+gp_export/cloud_config.json
+supabase/.temp/

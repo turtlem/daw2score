@@ -41,7 +41,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: daw2score-${{ matrix.name }}
+          name: riffdesk-${{ matrix.name }}
           path: |
             dist/*.exe
             dist/*.dmg
@@ -67,5 +67,5 @@ jobs:
           v="${TAG#v}"
           # release notes = the CHANGELOG.md section of this version
           awk -v v="$v" '$0 ~ "^## "v" " {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
-          gh release create "$TAG" --draft --title "daw2score $v" --notes-file notes.md \
+          gh release create "$TAG" --draft --title "Riffdesk $v" --notes-file notes.md \
             artifacts/*/dist/*.exe artifacts/*/dist/*.dmg

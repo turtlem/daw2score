@@ -121,6 +121,11 @@ def transcribe_folder(proj_path, folder_idx):
     trs = project.load(proj_path).tracks
     pdir = None
     folder = trs[folder_idx]
+    if not folder["is_folder"]:  # one drum signal (separated stem)
+        ends = [i["position"] + i["length"] for i in folder["items"]]
+        x = track_audio(pdir, folder, int((max(ends) + 1) * SR))
+        print(f"  {folder['name']!r}: drum stem")
+        return transcribe_stem(x)
     kids = []
     for c in trs[folder_idx + 1:]:
         if c["depth"] <= folder["depth"]:
@@ -194,16 +199,98 @@ def transcribe_folder(proj_path, folder_idx):
     return notes
 
 
+# drum stem (one mixed drum signal, e.g. separated from a song): hits per frequency band, each band
+# checked against the others (a kick is louder below 90 Hz than at the snare's body, etc.)
+STEM = {"kick": dict(thr=0.2, ratio_k=0.6),
+        # a kick has energy at the snare's body too: a snare on a kick needs a stronger crack
+        "snare": dict(thr=0.2, ratio_k=1.5, crack=0.15, crack_on_kick=0.6),
+        # hi-hat: high band onsets; on a snare hit (whose crack reaches the high band) kept when the high
+        # band is not weaker, relative to the crack, than on the snare hits usually
+        "hh": dict(thr=0.3, on_snare=0.3),
+        "crash": dict(thr=0.35, decay=0.6)}
+NEAR = 0.03  # s: simultaneous hits
+
+
+def transcribe_stem(x, P=STEM):
+    """GM drum hits from a mono drum mix x (SR). Kick, snare, hi-hat (open / closed), crash."""
+    x = x / (np.abs(x).max() + 1e-9)
+    notes = []
+
+    def add(frames, norms, gm, dur=0.1):
+        for f, a in zip(frames, norms):
+            t = f * HOP / SR
+            notes.append({"start": round(t, 4), "end": round(t + dur, 4), "pitch": gm,
+                          "amp": round(float(min(a, 1.0)) * 0.7, 3)})
+
+    def near(fr, others):
+        if not len(others) or not len(fr):
+            return np.zeros(len(fr), bool)
+        o = np.sort(others)
+        i = np.clip(np.searchsorted(o, fr), 1, len(o) - 1)
+        d = np.minimum(np.abs(o[i] - fr), np.abs(o[i - 1] - fr))
+        return d * HOP / SR < NEAR
+
+    sub, body, crack, air = band(x, hi=90), band(x, 150, 350), band(x, 1500, 5000), band(x, lo=7000)
+    q = P["kick"]
+    kick_fr, nm, _ = hits(sub, [body], thr=q["thr"], ratio_k=q["ratio_k"])
+    add(kick_fr, nm, GM["kick"])
+    q = P["snare"]
+    fr, nm, _ = hits(body, [sub], thr=q["thr"], ratio_k=q["ratio_k"])
+    cenv = envelope(crack)
+    ck = peaks_at(cenv, fr) / (np.percentile(cenv, 99.5) + 1e-9)
+    keep = ck >= np.where(near(fr, kick_fr), q["crack_on_kick"], q["crack"])
+    snare_fr = fr[keep]
+    add(snare_fr, nm[keep], GM["snare"])
+    q = P["hh"]
+    fr, nm, env = hits(air, thr=q["thr"], delta=0.05)
+    on_snare = near(fr, snare_fr)
+    r = peaks_at(env, fr) / (peaks_at(cenv, fr) + 1e-9)
+    if on_snare.any():
+        keep = ~on_snare | (r >= q["on_snare"] * np.median(r[on_snare]))
+        fr, nm, on_snare = fr[keep], nm[keep], on_snare[keep]
+    sm, sm_long = smooth(env), smooth(env, 0.05)
+    crashes = []
+    for i, (f, a) in enumerate(zip(fr, nm)):
+        nxt = fr[i + 1] if i + 1 < len(fr) else len(sm)
+        pk = sm[f:f + int(0.03 * SR / HOP)].max()
+        d = decay_len(sm, f, pk, nxt)
+        if a >= P["crash"]["thr"] and decay_len(sm_long, f, pk, len(sm), frac=0.3) > P["crash"]["decay"]:
+            crashes.append((f, a))
+            continue
+        add([f], [a], GM["hh_open" if d > (0.3 if on_snare[i] else 0.16) else "hh_closed"])
+    for f, a in crashes:
+        add([f], [a], GM["crash"], dur=0.5)
+    notes.sort(key=lambda n: (n["start"], n["pitch"]))
+    return notes
+
+
+def build_kids(trs, idx):
+    """The drum tracks of a folder (or the track itself for a drum stem)."""
+    f = trs[idx]
+    if not f["is_folder"]:
+        return [f]
+    out = []
+    for c in trs[idx + 1:]:
+        if c["depth"] <= f["depth"]:
+            break
+        out.append(c)
+    return out
+
+
 def run(proj_path, out_dir, folder_idx):
     os.makedirs(out_dir, exist_ok=True)
     out = os.path.join(out_dir, f"{folder_idx}.json")
-    name = project.load(proj_path).tracks[folder_idx]["name"]
+    trs = project.load(proj_path).tracks
+    name = trs[folder_idx]["name"]
+    its = [i for k in build_kids(trs, folder_idx) for i in k["items"]]
     if os.path.exists(out):
         try:
-            cached = json.load(open(out, encoding="utf-8")).get("name")
+            c = json.load(open(out, encoding="utf-8"))
         except (ValueError, OSError):
-            cached = None
-        if cached == name:  # the same folder (indices shift when tracks are added)
+            c = {}
+        if c.get("name") == name:  # the same folder (indices shift when tracks are added)
+            if transcribe.shift_cached(c, its):
+                json.dump(c, open(out, "w", encoding="utf-8"))
             print(f"cached {out}")
             return out
     print(f"drum transcription of folder [{folder_idx}]")
@@ -211,7 +298,8 @@ def run(proj_path, out_dir, folder_idx):
     import collections
     print("  hits:", dict(collections.Counter(n["pitch"] for n in notes)))
     with open(out, "w", encoding="utf-8") as f:
-        json.dump({"index": folder_idx, "name": name, "profile": {"kind": "drums"}, "notes": notes}, f)
+        t0 = min((i["position"] for i in its if i.get("file")), default=0.0)
+        json.dump({"index": folder_idx, "name": name, "profile": {"kind": "drums"}, "notes": notes, "t0": t0}, f)
     return out
 
 

@@ -61,9 +61,28 @@ def _audio(proj_path, trs, idxs, length):
     return out
 
 
+def is_midi(t):
+    return any(i.get("src_type") == "MIDI" and not i["mute"] for i in t["items"])
+
+
+def midi_chroma(t, bpm, nb):
+    """Per-beat pitch-class weights of a MIDI track (each note counts for the part of the beat it
+    sounds, scaled by velocity), normalized like the audio chroma. -> (chroma 12 x nb, activity nb)."""
+    import build_gp
+    c = np.zeros((12, nb))
+    for n in build_gp.midi_notes(t["items"], bpm):
+        b0, b1 = n["start"], max(n["end"], n["start"] + 0.25)
+        for b in range(int(b0), min(nb, int(np.ceil(b1)))):
+            c[n["pitch"] % 12, b] += (min(b1, b + 1) - max(b0, b)) * n["vel"] / 127.0
+    act = c.sum(axis=0)
+    act = (act / (np.percentile(act[act > 0], 90) + 1e-9)).clip(0, 1) if (act > 0).any() else act
+    return c / (c.max(axis=0, keepdims=True) + 1e-9) * act[None], act
+
+
 def detect(proj_path, harmony_idxs, bass_idxs, bpm, chord_idxs=()):
     """Returns (labels per beat ('N' = no chord), seconds per beat). Each harmony track is normalized
-    and weighted by its loudness per beat; the chord track itself counts 1.5x."""
+    and weighted by its loudness per beat; the chord track itself counts 1.5x. Audio and MIDI tracks
+    both work (MIDI through its notes)."""
     trs = project.load(proj_path).tracks
     ends = [i["position"] + i["length"] for k in list(harmony_idxs) + list(bass_idxs) for i in trs[k]["items"]]
     length = int((max(ends) + 1) * SR)
@@ -81,13 +100,25 @@ def detect(proj_path, harmony_idxs, bass_idxs, bpm, chord_idxs=()):
 
     G = np.zeros((12, nb))
     for i in harmony_idxs:
-        c, _ = bchroma(_audio(proj_path, trs, [i], length))
+        c = midi_chroma(trs[i], bpm, nb)[0] if is_midi(trs[i]) else bchroma(_audio(proj_path, trs, [i], length))[0]
         G += c * (1.5 if i in chord_idxs else 1.0)
     B = np.zeros((12, nb)); bass_on = np.zeros(nb)
-    if bass_idxs:
-        B, rb = bchroma(_audio(proj_path, trs, bass_idxs, length), fmin=librosa.note_to_hz("E1"), n_octaves=3)
+    midi_bass = [i for i in bass_idxs if is_midi(trs[i])]
+    audio_bass = [i for i in bass_idxs if i not in midi_bass]
+    if audio_bass:
+        B, rb = bchroma(_audio(proj_path, trs, audio_bass, length), fmin=librosa.note_to_hz("E1"), n_octaves=3)
         bass_on = (rb / (np.percentile(rb, 90) + 1e-9)).clip(0, 1)
         B = B / (B.max(axis=0, keepdims=True) + 1e-9)
+    for i in midi_bass:
+        c, act = midi_chroma(trs[i], bpm, nb)
+        B = np.maximum(B, c / (c.max(axis=0, keepdims=True) + 1e-9))
+        bass_on = np.maximum(bass_on, act)
+    return label(G, B, bass_on), spb
+
+
+def label(G, B, bass_on):
+    """Chord per beat from harmony chroma G (12 x nb), bass chroma B (12 x nb, max-normalized) and bass
+    activity (nb): templates + Viterbi smoothing; 'N' where there is too little harmony."""
     labels, S = [], []
     Gn = G / (np.linalg.norm(G, axis=0, keepdims=True) + 1e-9)
     for r in range(12):
@@ -99,7 +130,7 @@ def detect(proj_path, harmony_idxs, bass_idxs, bpm, chord_idxs=()):
     P = np.exp(S * 12); P /= P.sum(axis=0, keepdims=True)
     path = librosa.sequence.viterbi(P, librosa.sequence.transition_loop(len(labels), 0.93))
     energy = G.sum(axis=0)
-    return [labels[p] if energy[k] > 0.3 else "N" for k, p in enumerate(path)], spb
+    return [labels[p] if energy[k] > 0.3 else "N" for k, p in enumerate(path)]
 
 
 def strums(proj_path, idxs, bpm, slots_per_qn, thr=0.15, bars=None, anchors=()):

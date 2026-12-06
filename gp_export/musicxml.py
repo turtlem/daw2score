@@ -138,7 +138,7 @@ def write(song, path, kinds, bpm):
     sub(sub(root, "work"), "work-title", song.title)
     ident = sub(root, "identification")
     enc = sub(ident, "encoding")
-    sub(enc, "software", "daw2score")
+    sub(enc, "software", "Riffdesk")
     plist = sub(root, "part-list")
 
     parts = []

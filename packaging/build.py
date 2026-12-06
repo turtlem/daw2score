@@ -1,12 +1,13 @@
 """Build the installer for the current platform:
-    Windows -> dist/daw2score-<version>-setup.exe      (Inno Setup: winget install JRSoftware.InnoSetup)
-    macOS   -> dist/daw2score-<version>-macos-<arm64|x86_64>.dmg
+    Windows -> dist/Riffdesk-<version>-setup.exe      (Inno Setup: winget install JRSoftware.InnoSetup)
+    macOS   -> dist/Riffdesk-<version>-macos-<arm64|x86_64>.dmg
 
     uv sync --extra gui            (PyInstaller is in the dev group, installed by default)
     uv run python packaging/build.py [--skip-installer] [--skip-selftest]
 
 Steps: check the version numbers agree, npm ci for alphaTab, a pinned Node.js (downloaded once into build/,
-SHA-256 checked), the third-party license files, PyInstaller (packaging/daw2score.spec), the self-test on the
+SHA-256 checked), the separation model (made once with packaging/export_demucs.py when gp_export/models lacks
+it), the third-party license files, PyInstaller (packaging/riffdesk.spec), the self-test on the
 built app, then the installer / disk image. Macs are built on GitHub Actions (.github/workflows/build.yml).
 """
 import hashlib, importlib.metadata as md, os, platform, re, shutil, subprocess, sys, tarfile, time, urllib.request, zipfile
@@ -44,7 +45,7 @@ def download(url, dst, tries=4):
         for k in range(tries):
             print("downloading", url, flush=True)
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "daw2score-build"})
+                req = urllib.request.Request(url, headers={"User-Agent": "riffdesk-build"})
                 with urllib.request.urlopen(req, timeout=120) as r, open(dst + ".part", "wb") as f:
                     shutil.copyfileobj(r, f)
                 break
@@ -94,13 +95,13 @@ def version_info(v):
     s = f"""VSVersionInfo(
   ffi=FixedFileInfo(filevers={t}, prodvers={t}, mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
   kids=[StringFileInfo([StringTable('040904B0', [
-    StringStruct('CompanyName', 'daw2score'),
-    StringStruct('FileDescription', 'daw2score - DAW projects to Guitar Pro / MusicXML'),
+    StringStruct('CompanyName', 'Riffdesk'),
+    StringStruct('FileDescription', 'Riffdesk - write scores from DAW projects, play them in sync'),
     StringStruct('FileVersion', '{v}'),
-    StringStruct('InternalName', 'daw2score'),
+    StringStruct('InternalName', 'Riffdesk'),
     StringStruct('LegalCopyright', 'MIT License, (c) turtlem'),
-    StringStruct('OriginalFilename', 'daw2score.exe'),
-    StringStruct('ProductName', 'daw2score'),
+    StringStruct('OriginalFilename', 'Riffdesk.exe'),
+    StringStruct('ProductName', 'Riffdesk'),
     StringStruct('ProductVersion', '{v}')])]),
   VarFileInfo([VarStruct('Translation', [1033, 1200])])]
 )
@@ -113,7 +114,7 @@ def licenses(node_license):
     out = os.path.join(BUILD, "licenses")
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(out)
-    shutil.copy(os.path.join(ROOT, "LICENSE"), os.path.join(out, "daw2score-LICENSE.txt"))
+    shutil.copy(os.path.join(ROOT, "LICENSE"), os.path.join(out, "Riffdesk-LICENSE.txt"))
     shutil.copy(os.path.join(ROOT, "THIRD_PARTY_NOTICES.md"), out)
     for dist in md.distributions():
         name = dist.metadata["Name"]
@@ -159,21 +160,21 @@ def windows_installer(v, app):
     if not iscc:
         sys.exit("Inno Setup not found: winget install JRSoftware.InnoSetup")
     subprocess.run([iscc, f"/DAppVersion={v}", f"/DSourceDir={app}", f"/DOutputDir={DIST}",
-                    os.path.join(ROOT, "packaging", "daw2score.iss")], check=True)
-    return os.path.join(DIST, f"daw2score-{v}-setup.exe")
+                    os.path.join(ROOT, "packaging", "riffdesk.iss")], check=True)
+    return os.path.join(DIST, f"Riffdesk-{v}-setup.exe")
 
 
-MAC_README = """daw2score {v}
+MAC_README = """Riffdesk {v}
 
-1. Drag daw2score.app onto the Applications folder.
+1. Drag Riffdesk.app onto the Applications folder.
 2. First launch: the app is not notarized by Apple yet. Open it once, then go to
    System Settings > Privacy & Security and click "Open Anyway" (macOS 15+),
    or right-click the app > Open (macOS 14 and earlier).
 3. REAPER action (optional): in REAPER, Actions > Show action list > New action >
-   Load ReaScript..., pick "daw2score_export.lua" from this disk image (copy it to
+   Load ReaScript..., pick "riffdesk_export.lua" from this disk image (copy it to
    REAPER's Scripts folder first if you like). It opens the window on the current project.
 
-Log: ~/Library/Application Support/daw2score/daw2score.log
+Log: ~/Library/Application Support/Riffdesk/riffdesk.log
 https://github.com/turtlem/daw2score
 """
 
@@ -182,44 +183,61 @@ def mac_dmg(v, app):
     stage = os.path.join(BUILD, "dmg")
     shutil.rmtree(stage, ignore_errors=True)
     os.makedirs(stage)
-    subprocess.run(["ditto", app, os.path.join(stage, "daw2score.app")], check=True)  # keeps symlinks/signature
+    subprocess.run(["ditto", app, os.path.join(stage, "Riffdesk.app")], check=True)  # keeps symlinks/signature
     os.symlink("/Applications", os.path.join(stage, "Applications"))
-    shutil.copy(os.path.join(ROOT, "packaging", "daw2score_export.lua"), stage)
+    shutil.copy(os.path.join(ROOT, "packaging", "riffdesk_export.lua"), stage)
     open(os.path.join(stage, "Read me.txt"), "w").write(MAC_README.format(v=v))
-    dmg = os.path.join(DIST, f"daw2score-{v}-macos-{arch()}.dmg")
+    dmg = os.path.join(DIST, f"Riffdesk-{v}-macos-{arch()}.dmg")
     if os.path.exists(dmg):
         os.remove(dmg)
-    subprocess.run(["hdiutil", "create", "-volname", f"daw2score {v}", "-srcfolder", stage, "-ov",
+    subprocess.run(["hdiutil", "create", "-volname", f"Riffdesk {v}", "-srcfolder", stage, "-ov",
                     "-format", "UDZO", dmg], check=True)
     return dmg
+
+
+def separation_model():
+    """gp_export/models/htdemucs_6s.onnx (+ .json): exported from Demucs (MIT) with torch in a throwaway uv
+    environment when missing (CI), never committed."""
+    out = os.path.join(SRC, "models", "htdemucs_6s.onnx")
+    if os.path.exists(out) and os.path.exists(out + ".json"):
+        return
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    print("exporting the separation model (Demucs htdemucs_6s -> ONNX)...", flush=True)
+    subprocess.run([shutil.which("uv") or "uv", "run", "--no-project", "--python", "3.11", "--with", "demucs==4.1.0",
+                    "--with", "onnx", "--with", "torch", "--with", "soundfile", "python",
+                    os.path.join(ROOT, "packaging", "export_demucs.py"), out], check=True)
 
 
 def main():
     args = sys.argv[1:]
     v = version()
-    print(f"== daw2score {v} ({sys.platform}, {arch()})", flush=True)
+    print(f"== Riffdesk {v} ({sys.platform}, {arch()})", flush=True)
     os.makedirs(BUILD, exist_ok=True)
     gp7 = os.path.join(SRC, "gp7")
     if not os.path.isdir(os.path.join(gp7, "node_modules", "@coderline", "alphatab")):
         subprocess.run([shutil.which("npm") or "npm", "ci", "--no-audit", "--no-fund"], cwd=gp7, check=True)
+    separation_model()
     node_bin, node_license = node()
     licenses(node_license)
     if WIN:
         version_info(v)
     env = dict(os.environ, DAW2SCORE_NODE=node_bin, DAW2SCORE_VERSION=v)
-    for old in ("daw2score", "daw2score.app"):
+    for old in ("daw2score", "daw2score.app", "Riffdesk", "Riffdesk.app"):
         shutil.rmtree(os.path.join(DIST, old), ignore_errors=True)
     subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--distpath", DIST,
-                    "--workpath", os.path.join(BUILD, "pyinstaller"), os.path.join(ROOT, "packaging", "daw2score.spec")],
+                    "--workpath", os.path.join(BUILD, "pyinstaller"), os.path.join(ROOT, "packaging", "riffdesk.spec")],
                    check=True, env=env)
     if MAC:
-        app = os.path.join(DIST, "daw2score.app")
-        exe = os.path.join(app, "Contents", "MacOS", "daw2score")
+        app = os.path.join(DIST, "Riffdesk.app")
+        exe = os.path.join(app, "Contents", "MacOS", "Riffdesk")
     else:
-        app = os.path.join(DIST, "daw2score")
-        exe = os.path.join(app, "daw2score.exe")
+        app = os.path.join(DIST, "Riffdesk")
+        exe = os.path.join(app, "Riffdesk.exe")
         os.makedirs(os.path.join(app, "reaper"), exist_ok=True)
-        shutil.copy(os.path.join(ROOT, "packaging", "daw2score_export.lua"), os.path.join(app, "reaper"))
+        lua = os.path.join(ROOT, "packaging", "riffdesk_export.lua")
+        shutil.copy(lua, os.path.join(app, "reaper"))
+        # REAPER actions made with daw2score point at reaper/daw2score_export.lua: same script, new exe name
+        shutil.copy(lua, os.path.join(app, "reaper", "daw2score_export.lua"))
     size = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(app) for f in fs
                if not os.path.islink(os.path.join(r, f)))
     print(f"app: {app} ({size / 1e6:.0f} MB)", flush=True)
