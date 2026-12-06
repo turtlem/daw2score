@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 MODULES = ("project", "exporter", "transcribe", "build_gp", "musicxml", "sections", "tempo", "harmony",
            "drums_audio", "add_backing", "clean_bass", "bass_fix", "gpif", "dawproject", "drummap", "rhythm", "onepager",
-           "appinfo", "separate", "score", "align", "merge", "player", "library", "cloud", "account", "sheet", "lyrics", "updates", "theme", "gpedit")
+           "appinfo", "separate", "score", "align", "merge", "player", "library", "cloud", "account", "sheet", "lyrics", "updates", "theme", "gpedit", "stretch", "syncedit")
 
 
 def make_stems(d, bpm=120):
@@ -110,6 +110,16 @@ def play_check(say, gp, wav, d):
     if st != [1.0, 4.0]:
         raise RuntimeError(f"lyrics alignment {st}")
     say(f"ok   lyrics: typed text aligned on recognized words (CTranslate2 {ctranslate2.__version__})")
+    import stretch  # practice: 75 % speed, 2 semitones up on a 440 Hz tone
+    sr = 44100
+    tone = (0.3 * np.sin(2 * np.pi * 440 * np.arange(sr * 2) / sr) * 32767).astype(np.int16)
+    s = stretch.Stretcher([np.stack([tone, tone], 1)], sr, 0.75, 2)
+    y = np.concatenate([s.hop()[1] for _ in range(400) if not s.done()])
+    seg = y[sr // 2:sr // 2 + 16384, 0]
+    f = np.argmax(np.abs(np.fft.rfft(seg * np.hanning(len(seg))))) * sr / len(seg)
+    if abs(len(y) / sr - 2 / 0.75) > 0.15 or abs(f - 493.9) > 4:
+        raise RuntimeError(f"speed/transpose: {len(y) / sr:.2f}s, {f:.0f} Hz")
+    say(f"ok   practice speed 75 % + 2 semitones ({f:.0f} Hz, {len(y) / sr:.2f}s)")
     import library
     lib = library.Library(os.path.join(d, "library.json"))
     pid = lib.new_playlist("Test")

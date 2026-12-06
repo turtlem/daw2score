@@ -454,6 +454,8 @@ def digest(lib, p):
         bars = align.load(s["score"], s["audio"]) if st["score"] and st["audio"] else None
         items.append([sid, s.get("title"), s.get("artist"), s.get("lyrics") or "", sha256(s["score"]) if st["score"] else None,
                       sha256(s["audio"]) if st["audio"] else None, bars])
+        if s.get("loops"):  # only when set: digests made before loops existed stay valid
+            items[-1].append(s["loops"])
     return hashlib.sha256(json.dumps(items, sort_keys=True).encode()).hexdigest()
 
 
@@ -475,7 +477,7 @@ def push(cl, lib, pid, band=None, progress=print):
         progress(f"[{n + 1}] {s.get('title')}")
         e = {"position": n, "song_key": sid, "title": s.get("title"), "artist": s.get("artist"),
              "made_from": s.get("made_from"), "lyrics": s.get("lyrics") or None, "sync": None,
-             "lyrics_lines": None}
+             "lyrics_lines": None, "loops": s.get("loops") or None}
         if st["score"]:
             ext = os.path.splitext(s["score"])[1].lower()
             e["score_file"], e["score_ext"] = f"{band}/{sha256(s['score'])}{ext}", ext
@@ -527,6 +529,8 @@ def apply(cl, lib, cp, root, progress=print):
                                   "score": None, "made_from": e.get("made_from"), "added": time.strftime("%Y-%m-%d")}
         s["title"], s["artist"] = e.get("title") or s.get("title"), e.get("artist") or ""
         s["lyrics"] = e.get("lyrics") or ""
+        if "loops" in e:  # a server set up before loops existed has no such column: keep ours
+            s["loops"] = e.get("loops") or []
         d = os.path.join(folder, f"{e['position'] + 1:02d} - {_safe(e.get('title'))}")
         if e.get("score_file"):
             want = e["score_file"].split("/")[-1].split(".")[0]

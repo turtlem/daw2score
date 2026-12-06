@@ -4,6 +4,13 @@ Versions follow `MAJOR.MINOR.PATCH` (semantic versioning; 0.x while the project 
 
 ## Unreleased
 
+- **Sync editor, saved loops, metronome:** *Fix the sync…* shows the audio and its attacks under the score: drag
+  a bar line (Shift: with the rest of the song) and save. Drag over bars to loop them, save loops with their
+  speed (★, shared with the band), and turn on a metronome that follows the sync, the loop and the speed.
+- **Practice tools in the player:** loop the current section (L) or any bars (Shift+click), slow down or
+  speed up without changing the pitch (40–150 %), transpose ±12 semitones, and "+5 % each pass" to work a
+  passage up to tempo; the instruments stay separately adjustable.
+
 - **Edit in Guitar Pro:** from a song (Playlists) or in the player, the score opens in Guitar Pro; every save
   is taken into account and the edited score is the reference: chords and sections of the song sheet, lyrics
   (the lines above the beats on the vocal track), the player reloads it, and the band gets it at the next sync.

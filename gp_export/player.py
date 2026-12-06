@@ -6,7 +6,7 @@ shows a Guitar Pro score as tab + rhythm with a cursor that follows the audio.
 A .gp with an embedded audio track (written with a backing track, GP8) plays that track when no audio is given.
 Separation: separate.py (Demucs ONNX), stems cached per audio file. Audio out: sounddevice (PortAudio).
 """
-import bisect, math, os, sys, threading
+import bisect, collections, math, os, sys, threading
 
 import numpy as np
 
@@ -16,7 +16,7 @@ from PySide6.QtCore import QObject, QPointF, QRectF, QSettings, Qt, QThread, QTi
 from PySide6.QtGui import QAction, QColor, QFont, QFontMetricsF, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout,
                                QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea,
-                               QSlider, QSplitter, QToolBar, QVBoxLayout, QWidget)
+                               QSizePolicy, QSlider, QSpinBox, QSplitter, QToolBar, QVBoxLayout, QWidget)
 
 import appinfo, separate
 from score import QN, Score
@@ -71,7 +71,14 @@ def remember_song(qs, score, audio):
 # ---------------------------------------------------------------- audio
 
 class Engine:
-    """Mixes the channels (int16 [N, 2] each) in the PortAudio callback."""
+    """Mixes the channels (int16 [N, 2] each) in the PortAudio callback.
+
+    Practice tools: `loop` = (start, end) in audio seconds (playback jumps back to start at end);
+    speed / transposition (set_tempo): played through stretch.Stretcher, computed by a worker thread a
+    little ahead of the playhead (`AHEAD` s), the channels still mixed live with their gains; `trainer` =
+    (step, top): each loop pass raises the speed by `step` up to `top`. time() / seek() are always in
+    audio (song) seconds."""
+    AHEAD = 0.35
 
     def __init__(self):
         self.names, self.data, self.gain = [], [], np.zeros(0, np.float32)
@@ -83,6 +90,24 @@ class Engine:
         self.pre = None      # float32 [M, 2] count-in clicks: the first `lead` samples alone, the rest over the audio
         self.pre_pos = 0
         self.lead = 0
+        self.loop = None
+        self.loops = 0       # loop passes (the player watches it)
+        self.trainer = None
+        self.speed, self.semis = 1.0, 0
+        self.proc = None     # stretch.Stretcher while speed != 1 or transposed
+        self.queue = collections.deque()  # (audio sec, float32 [m, C]) ready to play
+        self.queued = 0
+        self.cur = None      # [audio sec of block start, block, offset]
+        self.worker = None
+        self.gen = 0         # bumped on every reset of the processed stream
+        self.metro = False   # metronome clicks on the score's beats while playing
+        self.beats = np.zeros(0)
+        self.accents = np.zeros(0, bool)
+        self.carry = None    # end of a click that did not fit in the last buffer
+        n = int(0.03 * SR)
+        env = np.exp(-np.arange(n) / (0.006 * SR)).astype(np.float32)
+        self.click_hi = 0.55 * env * np.sin(2 * np.pi * 1600 * np.arange(n) / SR).astype(np.float32)
+        self.click_lo = 0.38 * env * np.sin(2 * np.pi * 1050 * np.arange(n) / SR).astype(np.float32)
 
     def load(self, channels):
         """channels: [(name, int16 [N, 2] or float [2, N])]"""
@@ -90,16 +115,102 @@ class Engine:
             if w.dtype == np.int16:
                 return np.ascontiguousarray(w)
             return np.ascontiguousarray((np.clip(w, -1, 1).T * 32767).astype(np.int16))
+        t = self.time()
         with self.lock:
             self.names = [c[0] for c in channels]
             self.data = [pcm(w) for _, w in channels]
             self.n = max((len(d) for d in self.data), default=0)
             self.gain = np.ones(len(self.data), np.float32)
             self.pos = min(self.pos, self.n)
+        self.set_tempo(self.speed, self.semis, t)
 
     def set_gains(self, g):
         self.gain = np.asarray(g, np.float32)
 
+    def set_beats(self, times, accents):
+        """Song times of the score's beats (metronome), accents = first beat of each bar."""
+        with self.lock:
+            self.beats = np.asarray(times, float)
+            self.accents = np.asarray(accents, bool)
+
+    def _metro(self, mix, at, ts, rate, k):
+        """Clicks of the beats in song time [ts, ts + k*rate/SR) into mix[at:at+k] (rate = song s per s)."""
+        if not self.metro or not len(self.beats):
+            return
+        te = ts + k * rate / SR
+        i0, i1 = np.searchsorted(self.beats, [ts, te])
+        for j in range(i0, i1):
+            w = self.click_hi if self.accents[j] else self.click_lo
+            i = at + int((self.beats[j] - ts) * SR / rate)
+            n = min(len(w), len(mix) - i)
+            if n > 0:
+                mix[i:i + n] += w[:n, None]
+            if n < len(w):
+                rest = w[max(0, n):]
+                if self.carry is not None:
+                    both = np.zeros(max(len(rest), len(self.carry)), np.float32)
+                    both[:len(rest)] += rest
+                    both[:len(self.carry)] += self.carry
+                    rest = both
+                self.carry = rest
+
+    # ---- speed / transposition
+    def processed(self):
+        return self.proc is not None
+
+    def set_tempo(self, speed, semis, at=None):
+        import stretch
+        at = self.time() if at is None else at
+        speed, semis = max(0.25, min(2.0, float(speed))), int(semis)
+        with self.lock:
+            self.speed, self.semis = speed, semis
+            if (abs(speed - 1) < 1e-6 and semis == 0 and not self.trainer) or not self.data:
+                self.proc = None
+            elif self.proc is None or self.proc.data is not self.data:
+                self.proc = stretch.Stretcher(self.data, SR, speed, semis)
+            else:
+                self.proc.set(speed, semis)
+        self.seek(at)
+        if self.proc is not None and (self.worker is None or not self.worker.is_alive()):
+            self.worker = threading.Thread(target=self._work, daemon=True)
+            self.worker.start()
+
+    def _reset_proc(self, sec):
+        """(lock held) the processed stream restarts at audio time sec."""
+        self.gen += 1
+        self.queue.clear()
+        self.queued = 0
+        self.cur = None
+        self.proc.reset(sec * SR)
+        self.proc_t = sec
+
+    def _work(self):
+        import time as _time
+        while True:
+            with self.lock:
+                proc = self.proc
+                if proc is None:
+                    return
+                need = self.queued < self.AHEAD * SR and not proc.done()
+                gen = self.gen
+                if need:
+                    lp = self.loop
+                    if lp and proc.a / SR >= lp[1]:  # loop end reached: start the pass again
+                        self.loops += 1
+                        if self.trainer and self.speed < self.trainer[1] - 1e-6:
+                            self.speed = min(self.trainer[1], self.speed + self.trainer[0])
+                            proc.set(self.speed, self.semis)
+                        proc.reset(lp[0] * SR)
+            if not need:
+                _time.sleep(0.01)
+                continue
+            t, block = proc.hop()  # outside the lock: the callback keeps playing what is queued
+            with self.lock:
+                if gen == self.gen and self.proc is proc and len(block):
+                    self.queue.append((t, block))
+                    self.queued += len(block)
+
+    # ---- audio callback
     def _callback(self, out, frames, _time, _status):
         out.fill(0)
         if not self.playing:
@@ -114,24 +225,69 @@ class Engine:
                     return
                 out = out[k:]
                 frames -= k
+            carry, self.carry = self.carry, None
+            mix = self._mix_proc(frames) if self.proc is not None else self._mix_plain(frames)
+            if carry is not None:
+                mix[:min(len(carry), len(mix))] += carry[:len(mix), None]
+            if pre is not None:  # the rest of the clicks over the audio
+                seg = pre[self.pre_pos:self.pre_pos + len(mix)]
+                mix[:len(seg)] += seg
+                self.pre_pos += len(mix)
+                if self.pre_pos >= len(pre):
+                    self.pre = None
+            out[:len(mix)] = np.clip(mix, -1, 1)
+
+    def _mix_plain(self, frames):
+        mix = np.zeros((frames, 2), np.float32)
+        done = 0
+        while done < frames:
             a = self.pos
-            b = min(a + frames, self.n)
+            lend = min(int(self.loop[1] * SR), self.n) if self.loop else None
+            end = lend if lend is not None and a < lend else self.n
+            b = min(a + frames - done, end)
+            for d, g in zip(self.data, self.gain):
+                if g > 0 and a < len(d) and b > a:
+                    seg = d[a:min(b, len(d))]
+                    mix[done:done + len(seg)] += seg * (g / 32767.0)
             if b > a:
-                mix = np.zeros((b - a, 2), np.float32)
-                for d, g in zip(self.data, self.gain):
-                    if g > 0 and a < len(d):
-                        seg = d[a:min(b, len(d))]
-                        mix[:len(seg)] += seg * (g / 32767.0)
-                if pre is not None:  # the rest of the clicks over the audio
-                    seg = pre[self.pre_pos:self.pre_pos + (b - a)]
-                    mix[:len(seg)] += seg
-                    self.pre_pos += b - a
-                    if self.pre_pos >= len(pre):
-                        self.pre = None
-                out[:b - a] = np.clip(mix, -1, 1)
+                self._metro(mix, done, a / SR, 1.0, b - a)
+            done += max(0, b - a)
             self.pos = b
+            if lend is not None and a < lend <= b:  # loop end: back to its start, in the same buffer
+                self.pos = int(self.loop[0] * SR)
+                self.loops += 1
+                continue
             if b >= self.n:
                 self.playing = False
+                break
+            if b <= a:
+                break
+        return mix
+
+    def _mix_proc(self, frames):
+        mix = np.zeros((frames, 2), np.float32)
+        g = np.repeat(self.gain, 2)[:self.proc.C]
+        done = 0
+        while done < frames:
+            if self.cur is None:
+                if not self.queue:  # the worker is late (or the end): silence
+                    if self.proc.done():
+                        self.playing = False
+                    break
+                t, blk = self.queue.popleft()
+                self.cur = [t, blk, 0]
+            t, blk, off = self.cur
+            k = min(frames - done, len(blk) - off)
+            seg = blk[off:off + k]
+            mix[done:done + k, 0] = seg[:, 0::2] @ g[0::2]
+            mix[done:done + k, 1] = seg[:, 1::2] @ g[1::2]
+            self._metro(mix, done, t + off * self.speed / SR, self.speed, k)
+            done += k
+            self.queued -= k
+            self.cur[2] += k
+            if self.cur[2] >= len(blk):
+                self.cur = None
+        return mix
 
     def _ensure_stream(self):
         if self.stream is None:
@@ -146,9 +302,12 @@ class Engine:
         if not self.n:
             return
         self._ensure_stream()
+        t = self.time()
+        if self.loop and not self.loop[0] - 0.01 <= t < self.loop[1] - 0.05:
+            self.seek(self.loop[0])  # looping: always play inside the loop
+        elif t >= self.n / SR - 0.01:
+            self.seek(0)
         with self.lock:
-            if self.pos >= self.n:
-                self.pos = 0
             self.pre, self.pre_pos = pre, 0
             self.lead = len(pre) if pre is not None and lead is None else int(lead or 0)
             self.playing = True
@@ -159,19 +318,38 @@ class Engine:
             self.pre = None
 
     def seek(self, sec):
+        sec = min(max(sec, 0.0), self.n / SR)
         with self.lock:
-            self.pos = int(min(max(sec, 0.0) * SR, self.n))
+            self.pos = int(sec * SR)
             self.pre = None
+            if self.proc is not None:
+                self._reset_proc(sec)
+
+    def set_loop(self, loop):
+        """(start, end) audio seconds, or None."""
+        with self.lock:
+            self.loop = (max(0.0, loop[0]), min(self.n / SR, loop[1])) if loop and loop[1] > loop[0] + 0.05 else None
+            self.loops = 0
 
     def time(self):
-        """Time of the sample being heard (output latency taken into account)."""
-        t = self.pos / SR
-        if self.playing and not (self.pre is not None and self.pre_pos < self.lead) and self.stream is not None:
-            t -= self.stream.latency
-        return max(0.0, t)
+        """Audio time of the sample being heard (output latency taken into account)."""
+        clicks = self.pre is not None and self.pre_pos < self.lead
+        lat = self.stream.latency if self.playing and not clicks and self.stream is not None else 0.0
+        if self.proc is not None:
+            with self.lock:
+                if self.cur is not None:
+                    t = self.cur[0] + self.cur[2] * self.speed / SR
+                elif self.queue:
+                    t = self.queue[0][0]
+                else:
+                    t = getattr(self, "proc_t", self.pos / SR)
+            return max(0.0, t - lat * self.speed)
+        return max(0.0, self.pos / SR - lat)
 
     def close(self):
         self.playing = False
+        with self.lock:
+            self.proc = None
         if self.stream is not None:
             self.stream.close()
             self.stream = None
@@ -191,7 +369,7 @@ def click_track(times, accents, length):
     return out
 
 
-def count_in(score, audio_sec, bars):
+def count_in(score, audio_sec, bars, speed=1.0):
     """Count-in before playing from `audio_sec`: (audio time to start from = the beat at or before it,
     clicks buffer, seconds of clicks before the audio starts). The beats are those of the bar played there
     (6/8, 9/8, 12/8: dotted quarters), with its tempo (synced if the score is). Before the first bar, the
@@ -217,26 +395,28 @@ def count_in(score, audio_sec, bars):
     if beat <= 0.05 or beat > 4:
         return audio_sec, None, 0.0
     n = beats * bars
-    clicks = click_track([j * beat for j in range(n)], [j % beats == 0 for j in range(n)], n * beat)
+    ob = beat / speed  # played slower or faster: the clicks follow
+    clicks = click_track([j * ob for j in range(n)], [j % beats == 0 for j in range(n)], n * ob)
     at = max(0.0, score.sec(start) + score.offset)
     if before:  # the audio before bar 1 plays under the end of the count-in
-        return audio_sec, clicks, max(0.0, n * beat - (at - audio_sec))
-    return at, clicks, n * beat
+        return audio_sec, clicks, max(0.0, n * ob - (at - audio_sec) / speed)
+    return at, clicks, n * ob
 
 
 # ---------------------------------------------------------------- score view
 
-BG = INK = MUTE = LINE = ACCENT = CURSOR = PLAYBAR = ACCENT2 = None
+BG = INK = MUTE = LINE = ACCENT = CURSOR = PLAYBAR = ACCENT2 = LOOPC = None
 
 
 def set_colors():
     """Tab view colours from the current theme (theme.apply calls it again on a change)."""
     import theme
-    global BG, INK, MUTE, LINE, ACCENT, CURSOR, PLAYBAR, ACCENT2
+    global BG, INK, MUTE, LINE, ACCENT, CURSOR, PLAYBAR, ACCENT2, LOOPC
     c = theme.C
     BG, INK, MUTE, LINE, ACCENT, ACCENT2 = (QColor(c[k]) for k in ("tab_bg", "tab_ink", "tab_mute", "tab_line",
                                                                      "tab_accent", "tab_accent2"))
     CURSOR, PLAYBAR = QColor(*c["tab_cursor"]), QColor(*c["tab_playbar"])
+    LOOPC = QColor(234, 88, 12, 26)  # loop bars: a light orange wash
     try:
         from PySide6.QtWidgets import QApplication
         for w in QApplication.allWidgets():
@@ -262,6 +442,8 @@ REST_GLYPH = {1: "\U0001D13B", 2: "\U0001D13C", 4: "\U0001D13D", 8: "\U0001D13E"
 
 class TabView(QWidget):
     seek = Signal(int, float)  # master bar, fraction of the bar
+    select = Signal(int)       # master bar shift-clicked: loop range up to it
+    select_range = Signal(int, int)  # master bars dragged over: loop them
     PAD = 12  # space before the first and after the last beat of a bar
 
     def __init__(self):
@@ -270,6 +452,7 @@ class TabView(QWidget):
         self.zoom = 1.0
         self.rows, self.boxes = [], {}  # rows: (y, height, [bar idx]); boxes: bar -> QRectF of the staff
         self.cursor = None  # (bar, tick in bar)
+        self.loop_bars = set()  # master bars of the loop (highlighted)
         self.setMinimumWidth(400)
         self.f_fret = QFont("Segoe UI", 9)
         self.f_fret.setBold(True)
@@ -405,8 +588,34 @@ class TabView(QWidget):
         p = e.position()
         for b, r in self.boxes.items():
             if r.adjusted(0, -24, 0, 44).contains(p):
-                self.seek.emit(b, self.x_pos(b, p.x()) / max(1, self.score.bars[b]["len"]))
+                if e.modifiers() & Qt.ShiftModifier:
+                    self.select.emit(b)
+                else:
+                    self._press = (b, None)
+                    self.seek.emit(b, self.x_pos(b, p.x()) / max(1, self.score.bars[b]["len"]))
                 return
+
+    def bar_under(self, p):
+        for b, r in self.boxes.items():
+            if r.adjusted(0, -24, 0, 44).contains(p):
+                return b
+        return None
+
+    def mouseMoveEvent(self, e):
+        press = getattr(self, "_press", None)
+        if not press or not e.buttons() & Qt.LeftButton:
+            return
+        b = self.bar_under(e.position())
+        if b is not None and b != press[1] and (b != press[0] or press[1] is not None):
+            self._press = (press[0], b)
+            self.select_range.emit(press[0], b)
+
+    def mouseReleaseEvent(self, e):
+        self._press = None
+
+    def set_loop_bars(self, bars):
+        self.loop_bars = set(bars)
+        self.update()
 
     # painting
     def paintEvent(self, e):
@@ -425,6 +634,9 @@ class TabView(QWidget):
                 continue
             top = y + self.head()
             x0, x1 = self.boxes[row[0]].left(), self.boxes[row[-1]].right()
+            for b in row:
+                if b in self.loop_bars:
+                    p.fillRect(self.boxes[b].adjusted(0, -10, 0, 44), LOOPC)
             if self.cursor and self.cursor[0] in row:
                 p.fillRect(self.boxes[self.cursor[0]].adjusted(0, -10, 0, 44), PLAYBAR)
             # tuning letters at the start of the row
@@ -882,6 +1094,12 @@ class Player(QMainWindow):
                                     "separated)"))
         self.align_btn.clicked.connect(self.auto_align)
         tb.addWidget(self.align_btn)
+        self.fix_btn = QPushButton(T("Corriger le calage…", "Fix the sync…"))
+        self.fix_btn.setCheckable(True)
+        self.fix_btn.setToolTip(T("Affiche l'audio et les barres de mesure pour corriger le calage à la main",
+                                  "Shows the audio and the bar lines to fix the sync by hand"))
+        self.fix_btn.toggled.connect(self.edit_sync)
+        tb.addWidget(self.fix_btn)
         self.gp_btn = QPushButton("✎ " + T("Modifier dans Guitar Pro", "Edit in Guitar Pro"))
         self.gp_btn.setToolTip(T("Ouvre la partition dans Guitar Pro ; à chaque enregistrement elle est rechargée ici",
                                  "Opens the score in Guitar Pro; every time you save it, it is reloaded here"))
@@ -926,7 +1144,7 @@ class Player(QMainWindow):
         self.track_cb.setMinimumWidth(160)
         self.track_cb.currentIndexChanged.connect(lambda k: k >= 0 and self.view.set_track(k))
         tb.addWidget(self.track_cb)
-        tb.addWidget(QLabel(T("  Décalage ", "  Offset ")))
+        self._tail = []  # on the second toolbar (build_practice); the offset goes in the sync editor
         self.offset = QDoubleSpinBox()
         self.offset.setRange(-600, 600)
         self.offset.setDecimals(2)
@@ -935,17 +1153,21 @@ class Player(QMainWindow):
         self.offset.setToolTip(T("Instant de l'audio où commence la première mesure", "Audio time at which the "
                                  "first bar starts"))
         self.offset.valueChanged.connect(self.set_offset)
-        tb.addWidget(self.offset)
-        tb.addWidget(QLabel(T("  Zoom ", "  Zoom ")))
+        self._tail.append(QLabel(T("  Zoom ", "  Zoom ")))
         self.zoom = QSlider(Qt.Horizontal)
         self.zoom.setRange(70, 180)
         self.zoom.setValue(100)
         self.zoom.setFixedWidth(90)
         self.zoom.valueChanged.connect(self.set_zoom)
-        tb.addWidget(self.zoom)
+        self._tail.append(self.zoom)
         self.follow = QCheckBox(T("Suivre", "Follow"))
         self.follow.setChecked(True)
-        tb.addWidget(self.follow)
+        self._tail.append(self.follow)
+
+        self.addToolBarBreak()
+        self.build_practice()
+        self.view.select.connect(self.select_bars)
+        self.view.select_range.connect(self.select_range)
 
         self.mixer = QWidget()
         self.mixer_lay = QHBoxLayout(self.mixer)
@@ -961,6 +1183,8 @@ class Player(QMainWindow):
         bl.addWidget(self.progress)
         bl.addWidget(self.status)
         split = QSplitter(Qt.Vertical)
+        self.split = split
+        self.sync_ed = None
         split.addWidget(self.scroll)
         split.addWidget(bottom)
         split.setStretchFactor(0, 1)
@@ -1005,7 +1229,12 @@ class Player(QMainWindow):
             return
         QApplication.restoreOverrideCursor()
         sc.offset = self.offset.value()
+        if self.loop_btn.isChecked():
+            self.loop_btn.setChecked(False)  # a loop of the previous score
+        if self.sync_ed is not None and self.sync_ed.isVisible():
+            self.edit_sync(False)
         self.score = sc
+        self.fill_loops()
         import cloud
         self._score_sha = cloud.sha256(path)
         for f in self.gp_watch.files():
@@ -1097,6 +1326,8 @@ class Player(QMainWindow):
             self.offset.setValue(0.0)
             self.status.setText(T(f"Partition calée : {len(pts)} mesures placées sur l'enregistrement.",
                                   f"Score synced: {len(pts)} bars placed on the recording."))
+            if self.loop_range:
+                self.apply_loop(self.loop_range)
             self.tick()
         self.update_buttons()
 
@@ -1195,18 +1426,334 @@ class Player(QMainWindow):
 
     def update_buttons(self):
         self.gp_btn.setEnabled(bool(self.score))
+        self.fix_btn.setEnabled(bool(self.score and self.engine.n))
         separated = len(self.strips) > 1
         self.sep_btn.setEnabled(bool(self.audio) and not self.thread and not separated)
         self.align_btn.setEnabled(bool(self.audio and self.score) and not self.thread)
         self.play_btn.setEnabled(bool(self.engine.n))
 
     # transport
+    # practice: loop, speed, transposition
+    def build_practice(self):
+        tb = QToolBar(T("Travail", "Practice"))
+        tb.setMovable(False)
+        self.addToolBar(tb)
+        self.loop_btn = QPushButton("⟲ " + T("Boucle", "Loop"))
+        self.loop_btn.setCheckable(True)
+        self.loop_btn.setToolTip(T("Boucle la section en cours (L). Maj+clic sur une mesure : boucle de la mesure en "
+                                   "cours jusqu'à celle-ci.", "Loops the current section (L). Shift+click a bar: "
+                                   "loops from the current bar to that one."))
+        self.loop_btn.toggled.connect(self.toggle_loop)
+        import theme
+        self.loop_btn.setStyleSheet(f"QPushButton:checked{{background:{theme.C['accent']};color:{theme.C['accent_text']};"
+                                    f"border-color:{theme.C['accent']}}}")
+        tb.addWidget(self.loop_btn)
+        self.loop_lbl = QLabel("")
+        self.loop_lbl.setMinimumWidth(150)
+        tb.addWidget(self.loop_lbl)
+        self.loops_cb = QComboBox()
+        self.loops_cb.setMinimumWidth(150)
+        self.loops_cb.setToolTip(T("Boucles enregistrées pour ce morceau (partagées avec le groupe quand il est dans "
+                                   "une playlist)", "Loops saved for this song (shared with the band when it is in a "
+                                   "playlist)"))
+        self.loops_cb.activated.connect(self.use_saved_loop)
+        tb.addWidget(self.loops_cb)
+        save_loop = QPushButton("★")
+        save_loop.setFixedWidth(30)
+        save_loop.setToolTip(T("Enregistrer la boucle (avec sa vitesse)", "Save the loop (with its speed)"))
+        save_loop.clicked.connect(self.save_loop)
+        tb.addWidget(save_loop)
+        del_loop = QPushButton("✕")
+        del_loop.setFixedWidth(30)
+        del_loop.setToolTip(T("Supprimer la boucle enregistrée choisie", "Delete the chosen saved loop"))
+        del_loop.clicked.connect(self.delete_loop)
+        tb.addWidget(del_loop)
+        tb.addSeparator()
+        self.metro_cb = QCheckBox(T("Métronome", "Metronome"))
+        self.metro_cb.setToolTip(T("Clic sur chaque temps pendant la lecture (calé sur la partition, suit la vitesse)",
+                                   "A click on every beat while playing (follows the score's sync and the speed)"))
+        self.metro_cb.toggled.connect(lambda on: setattr(self.engine, "metro", on))
+        tb.addWidget(self.metro_cb)
+        tb.addSeparator()
+        tb.addWidget(QLabel(T(" Vitesse ", " Speed ")))
+        self.speed_cb = QComboBox()
+        for v in range(40, 155, 5):
+            self.speed_cb.addItem(f"{v} %", v)
+        self.speed_cb.setCurrentIndex(self.speed_cb.findData(100))
+        self.speed_cb.setToolTip(T("Ralentir ou accélérer sans changer la hauteur", "Slow down or speed up without "
+                                   "changing the pitch"))
+        self.speed_cb.currentIndexChanged.connect(self.set_tempo)
+        tb.addWidget(self.speed_cb)
+        self.trainer_cb = QCheckBox(T("+5 % à chaque tour", "+5% each pass"))
+        self.trainer_cb.setToolTip(T("En boucle, la vitesse monte de 5 % à chaque passage, jusqu'à 100 %",
+                                     "While looping, the speed goes up 5% on every pass, up to 100%"))
+        self.trainer_cb.toggled.connect(self.set_tempo)
+        tb.addWidget(self.trainer_cb)
+        tb.addSeparator()
+        tb.addWidget(QLabel(T(" Transposer ", " Transpose ")))
+        self.semis = QSpinBox()
+        self.semis.setRange(-12, 12)
+        self.semis.setSuffix(T(" demi-tons", " semitones"))
+        self.semis.setToolTip(T("Change la tonalité de l'audio (pour le chanteur, ou un accordage plus bas)",
+                                "Changes the key of the audio (for the singer, or a lower tuning)"))
+        self.semis.valueChanged.connect(self.set_tempo)
+        tb.addWidget(self.semis)
+        reset = QPushButton(T("Normal", "Normal"))
+        reset.setToolTip(T("Vitesse 100 %, sans transposition", "100% speed, no transposition"))
+        reset.clicked.connect(self.reset_tempo)
+        tb.addWidget(reset)
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        tb.addWidget(spacer)
+        for w in self._tail:
+            tb.addWidget(w)
+        self.loop_range = None  # (first, last) played bar indices
+        self._loops_seen = 0
+        lk = QAction(self)
+        lk.setShortcut(QKeySequence(Qt.Key_L))
+        lk.triggered.connect(lambda: self.loop_btn.toggle())
+        self.addAction(lk)
+
+    # sync editor
+    def edit_sync(self, on):
+        if on and not (self.score and self.engine.n):
+            self.fix_btn.setChecked(False)
+            return
+        if on and self.sync_ed is None:
+            import syncedit
+            self.sync_ed = syncedit.SyncEditor(self)
+            self.split.insertWidget(1, self.sync_ed)
+        if self.sync_ed is not None:
+            if not on and self.sync_ed.dirty and QMessageBox.question(
+                    self, appinfo.NAME, T("Enregistrer les corrections du calage ?", "Save the sync corrections?")) \
+                    == QMessageBox.Yes:
+                self.sync_ed.save()
+            self.sync_ed.setVisible(on)
+            if on:
+                self.sync_ed.load()
+                self.split.setSizes([500, 200, 120])
+        if self.fix_btn.isChecked() != on:
+            self.fix_btn.blockSignals(True)
+            self.fix_btn.setChecked(on)
+            self.fix_btn.blockSignals(False)
+
+    def after_sync_change(self):
+        """The bar times changed (sync editor): loop and metronome follow."""
+        if self.loop_range:
+            self.apply_loop(self.loop_range, seek=False)
+        self._beats_key = None
+        self.tick()
+
+    def update_beats(self):
+        """Metronome beats (song seconds) from the score as synced now; recomputed when it changes."""
+        sc = self.score
+        key = (id(sc), id(sc.align) if sc else None, sc.offset if sc else None)
+        if key == getattr(self, "_beats_key", None):
+            return
+        self._beats_key = key
+        times, acc = [], []
+        if sc:
+            for m in sc.timeline:
+                bar = sc.bars[m["bar"]]
+                num, den = bar["num"], bar["den"]
+                beats = num // 3 if den == 8 and num % 3 == 0 and num > 3 else num
+                blen = (m["end"] - m["start"]) / beats
+                for j in range(beats):
+                    times.append(sc.sec(m["start"] + j * blen) + sc.offset)
+                    acc.append(j == 0)
+        self.engine.set_beats(times, acc)
+
+    # saved loops: the library song's "loops" when the score is in the library, else the player settings
+    def _song_ref(self):
+        import library
+        w = None
+        if "gui" in sys.modules:
+            g = sys.modules["gui"]
+            w = g.alive(QApplication.instance().property("library_window"))
+        lib = w.lib if w else library.Library()
+        sid = library.song_by_score(lib, self.score.path)
+        return lib, sid, (w.save if w else lib.save)
+
+    def _loops_key(self):
+        import hashlib
+        return "player/loops/" + hashlib.sha1(os.path.normcase(os.path.abspath(self.score.path)).encode()).hexdigest()
+
+    def saved_loops(self):
+        import json
+        if not self.score:
+            return []
+        lib, sid, _ = self._song_ref()
+        if sid:
+            return list(lib.songs[sid].get("loops") or [])
+        try:
+            return json.loads(self.qs.value(self._loops_key(), "[]") or "[]")
+        except ValueError:
+            return []
+
+    def store_loops(self, loops):
+        import json
+        lib, sid, save = self._song_ref()
+        if sid:
+            lib.update(sid, loops=loops)
+            save()
+        else:
+            self.qs.setValue(self._loops_key(), json.dumps(loops))
+        self.fill_loops()
+
+    def fill_loops(self, select=None):
+        self.loops_cb.blockSignals(True)
+        self.loops_cb.clear()
+        loops = self.saved_loops()
+        self.loops_cb.addItem(T("Boucles enregistrées…", "Saved loops…") if loops else T("(aucune boucle)", "(no loop)"))
+        for i, lp in enumerate(loops):
+            self.loops_cb.addItem(f"{lp['name']} · {lp.get('speed', 100)} %", i)
+        if select is not None:
+            self.loops_cb.setCurrentIndex(select + 1)
+        self.loops_cb.blockSignals(False)
+
+    def use_saved_loop(self, idx):
+        loops = self.saved_loops()
+        if idx < 1 or idx > len(loops) or not self.score:
+            return
+        lp = loops[idx - 1]
+        n = len(self.score.timeline)
+        a, b = max(0, min(n - 1, lp["a"])), max(0, min(n - 1, lp["b"]))
+        k = self.speed_cb.findData(int(lp.get("speed", 100)))
+        if k >= 0:
+            self.speed_cb.setCurrentIndex(k)
+        self.apply_loop((min(a, b), max(a, b)))
+
+    def save_loop(self):
+        from PySide6.QtWidgets import QInputDialog
+        if not self.score or not self.loop_range:
+            QMessageBox.information(self, appinfo.NAME, T("Choisis d'abord une boucle (bouton Boucle, ou glisse sur des "
+                                                          "mesures).", "Choose a loop first (Loop button, or drag over "
+                                                          "bars)."))
+            return
+        a, b = self.loop_range
+        tl = self.score.timeline
+        sec = next((self.score.bars[tl[i]["bar"]]["section"] for i in range(a, -1, -1)
+                    if self.score.bars[tl[i]["bar"]].get("section")), None)
+        default = f"{sec or T('Mesures', 'Bars')} {tl[a]['bar'] + 1}–{tl[b]['bar'] + 1}"
+        name, ok = QInputDialog.getText(self, appinfo.NAME, T("Nom de la boucle :", "Loop name:"), text=default)
+        if not ok or not name.strip():
+            return
+        loops = [lp for lp in self.saved_loops() if lp["name"] != name.strip()]
+        loops.append({"name": name.strip(), "a": a, "b": b, "speed": int(self.speed_cb.currentData() or 100)})
+        self.store_loops(loops)
+        self.fill_loops(len(loops) - 1)
+
+    def delete_loop(self):
+        idx = self.loops_cb.currentIndex()
+        loops = self.saved_loops()
+        if 1 <= idx <= len(loops):
+            del loops[idx - 1]
+            self.store_loops(loops)
+
+    def select_range(self, b0, b1):
+        """Bars dragged over in the tab view: loop them (occurrences nearest to the current bar)."""
+        if not self.score:
+            return
+        k = self.current_played()
+        tl = self.score.timeline
+        o0 = [i for i, m in enumerate(tl) if m["bar"] == b0]
+        o1 = [i for i, m in enumerate(tl) if m["bar"] == b1]
+        if not o0 or not o1:
+            return
+        i0 = min(o0, key=lambda i: abs(i - k))
+        i1 = min(o1, key=lambda i: abs(i - i0))
+        self.apply_loop((min(i0, i1), max(i0, i1)))
+
+    def speed(self):
+        return (self.speed_cb.currentData() or 100) / 100.0
+
+    def set_tempo(self, *_):
+        self.engine.trainer = (0.05, 1.0) if self.trainer_cb.isChecked() and self.speed() < 1.0 else None
+        self.engine.set_tempo(self.speed(), self.semis.value())
+        self.tick()
+
+    def reset_tempo(self):
+        for w, v in ((self.speed_cb, self.speed_cb.findData(100)), (self.semis, 0)):
+            w.blockSignals(True)
+            w.setCurrentIndex(v) if w is self.speed_cb else w.setValue(v)
+            w.blockSignals(False)
+        self.trainer_cb.setChecked(False)
+        self.set_tempo()
+
+    def section_range(self, k):
+        """(first, last) played bars of the section around played bar k: the score's markers, else the
+        proposed sections (as on the song sheet), else 4 bars."""
+        tl = self.score.timeline
+        starts = sorted({i for i, m in enumerate(tl) if self.score.bars[m["bar"]].get("section")} | {0})
+        if len(starts) < 2:
+            if getattr(self.score, "_proposed", None) is None:
+                try:
+                    import sheet
+                    self.score._proposed = sorted({max(0, b - 1) for b in sheet.propose(self.score)} | {0})
+                except Exception:  # noqa: BLE001
+                    self.score._proposed = [0]
+            starts = self.score._proposed
+        if len(starts) < 2:
+            a = k - k % 4
+            return a, min(len(tl) - 1, a + 3)
+        i = bisect.bisect_right(starts, k) - 1
+        return starts[i], (starts[i + 1] - 1 if i + 1 < len(starts) else len(tl) - 1)
+
+    def current_played(self):
+        loc = self.score.locate(self.engine.time() + 0.02) if self.score else None  # a bar start rounds into it
+        return loc[0] if loc else 0
+
+    def select_bars(self, bar):
+        """Shift+click: loop from the current bar to `bar` (its occurrence nearest to the current one)."""
+        if not self.score:
+            return
+        k = self.loop_range[0] if self.loop_btn.isChecked() and self.loop_range else self.current_played()
+        occ = [i for i, m in enumerate(self.score.timeline) if m["bar"] == bar]
+        if not occ:
+            return
+        j = min(occ, key=lambda i: abs(i - k))
+        self.apply_loop((min(k, j), max(k, j)))
+
+    def toggle_loop(self, on):
+        if not on:
+            self.loop_range = None
+            self.engine.set_loop(None)
+            self.view.set_loop_bars([])
+            self.loop_lbl.setText("")
+            return
+        if not self.score:
+            self.loop_btn.setChecked(False)
+            return
+        if not self.loop_range:
+            self.apply_loop(self.section_range(self.current_played()))
+
+    def apply_loop(self, rng, seek=True):
+        sc = self.score
+        a, b = rng
+        tl = sc.timeline
+        self.loop_range = (a, b)
+        t0, t1 = sc.sec(tl[a]["start"]) + sc.offset, sc.sec(tl[b]["end"]) + sc.offset
+        self.engine.set_loop((t0, t1))
+        self.view.set_loop_bars({tl[i]["bar"] for i in range(a, b + 1)})
+        name = next((sc.bars[tl[i]["bar"]]["section"] for i in range(a, -1, -1) if sc.bars[tl[i]["bar"]].get("section")),
+                    None)
+        self.loop_lbl.setText(T(f"mes. {tl[a]['bar'] + 1}–{tl[b]['bar'] + 1}", f"bars {tl[a]['bar'] + 1}–{tl[b]['bar'] + 1}")
+                              + (f" · {name}" if name else ""))
+        if not self.loop_btn.isChecked():
+            self.loop_btn.blockSignals(True)
+            self.loop_btn.setChecked(True)
+            self.loop_btn.blockSignals(False)
+        t = self.engine.time()
+        if seek and not t0 - 0.01 <= t < t1 - 0.1:
+            self.engine.seek(t0)
+        self.tick()
+
     def toggle(self):
         if self.engine.playing:
             self.engine.pause()
         else:
             bars = self.count_cb.currentIndex()
-            start, clicks, lead = count_in(self.score, self.engine.time(), bars) if bars else (0, None, 0)
+            start, clicks, lead = count_in(self.score, self.engine.time(), bars, self.speed()) if bars else (0, None, 0)
             if clicks is not None:
                 self.engine.seek(start)
             self.engine.play(clicks, int(round(lead * SR)))
@@ -1223,6 +1770,8 @@ class Player(QMainWindow):
     def set_offset(self, v):
         if self.score:
             self.score.offset = v
+            if self.loop_range:
+                self.apply_loop(self.loop_range)
             self.tick()
 
     def set_zoom(self, v):
@@ -1231,6 +1780,17 @@ class Player(QMainWindow):
 
     def tick(self):
         t = self.engine.time()
+        if self.score:
+            self.update_beats()
+        if self.sync_ed is not None and self.sync_ed.isVisible():
+            self.sync_ed.follow(t, self.engine.playing)
+        if self.engine.loops != self._loops_seen:  # a loop pass: the trainer may have raised the speed
+            self._loops_seen = self.engine.loops
+            v = int(round(self.engine.speed * 100))
+            if v != self.speed_cb.currentData():
+                self.speed_cb.blockSignals(True)
+                self.speed_cb.setCurrentIndex(self.speed_cb.findData(v))
+                self.speed_cb.blockSignals(False)
         total = self.engine.n / SR
         self.time_lbl.setText(f"{fmt_time(t)} / {fmt_time(total)}")
         self.play_btn.setText("⏸" if self.engine.playing else "▶")

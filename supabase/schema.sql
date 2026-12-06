@@ -137,10 +137,12 @@ create table if not exists public.cloud_songs (
   audio_src_sha text,                -- sha256 of the uploader's original audio (recognises it)
   sync jsonb,                        -- [[played bar index, audio seconds], ...]
   lyrics text,                       -- for the song sheet ("[Section]" lines place each part)
-  lyrics_lines jsonb                 -- lyrics placed on the score: [[tick, line], ...]
+  lyrics_lines jsonb,                -- lyrics placed on the score: [[tick, line], ...]
+  loops jsonb                        -- saved practice loops: [{name, a, b (played bars), speed}]
 );
 alter table public.cloud_songs add column if not exists lyrics text;
 alter table public.cloud_songs add column if not exists lyrics_lines jsonb;
+alter table public.cloud_songs add column if not exists loops jsonb;
 create index if not exists cloud_songs_playlist on public.cloud_songs (playlist_id, position);
 
 -- the whole playlist in one transaction, with optimistic locking: base_rev must be the revision the
@@ -187,10 +189,10 @@ begin
     delete from public.cloud_songs where playlist_id = pid;
   end if;
   insert into public.cloud_songs (playlist_id, position, song_key, title, artist, made_from, score_file, score_ext,
-                                  audio_file, audio_src_sha, sync, lyrics, lyrics_lines)
+                                  audio_file, audio_src_sha, sync, lyrics, lyrics_lines, loops)
   select pid, (s ->> 'position')::int, s ->> 'song_key', s ->> 'title', s ->> 'artist', s ->> 'made_from',
          s ->> 'score_file', s ->> 'score_ext', s ->> 'audio_file', s ->> 'audio_src_sha', s -> 'sync', s ->> 'lyrics',
-         s -> 'lyrics_lines'
+         s -> 'lyrics_lines', s -> 'loops'
   from jsonb_array_elements(p_songs) as s;
   return jsonb_build_object('id', pid, 'rev', r);
 end $$;

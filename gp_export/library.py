@@ -184,6 +184,15 @@ def make_sheet(s, out=None):
                        timed=timed_lyrics(s))
 
 
+def song_by_score(lib, path):
+    """Id of the library song whose score is `path`, else None."""
+    if not path:
+        return None
+    key = os.path.normcase(os.path.abspath(path))
+    return next((sid for sid, s in lib.songs.items() if s.get("score") and
+                 os.path.normcase(os.path.abspath(s["score"])) == key), None)
+
+
 def _err():
     import theme
     return theme.color("err")
@@ -321,7 +330,8 @@ def export_playlist(lib, pid, out, mp3=True, stems=False, progress=print):
                 short = _safe(s.get("title") or "?")[:40].strip(" .")  # Windows paths stay short
                 folder = f"songs/{n:02d} - {short}"
                 e = {"title": s.get("title"), "artist": s.get("artist"), "made_from": s.get("made_from"),
-                     "lyrics": s.get("lyrics") or None, "lyrics_lines": timed_lyrics(s)}
+                     "lyrics": s.get("lyrics") or None, "lyrics_lines": timed_lyrics(s),
+                     "loops": s.get("loops") or None}
                 progress(f"[{n}] {s.get('title')}")
                 if st["score"]:
                     e["score"] = f"{folder}/{short}{os.path.splitext(s['score'])[1].lower()}"
@@ -416,6 +426,8 @@ def import_playlist(lib, pkg, dest=None, progress=print):
             sid = old.get(e.get("title"))
             fields = dict(title=e.get("title") or "?", artist=e.get("artist") or "", score=score, audio=audio,
                           made_from=e.get("made_from"), lyrics=e.get("lyrics") or "")
+            if e.get("loops"):
+                fields["loops"] = e["loops"]
             if score and e.get("lyrics_lines"):
                 import cloud
                 fields.update(lyrics_lines=e["lyrics_lines"], lyrics_sha=cloud.sha256(score))
