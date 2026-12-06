@@ -167,7 +167,7 @@ language plpgsql security definer set search_path = '' as $$
 declare pid uuid; r bigint; mv text;
 begin
   select value into mv from public.app_config where key = 'min_version';
-  if mv is not null and public.version_num(p_app_version)[1:3] < public.version_num(mv)[1:3] then
+  if mv is not null and (public.version_num(p_app_version))[1:3] < (public.version_num(mv))[1:3] then
     raise exception 'update_required: the band needs Riffdesk % or newer', mv;
   end if;
   if not public.is_member(p_band) then
