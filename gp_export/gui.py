@@ -1207,10 +1207,10 @@ class Main(QMainWindow):
         if self.P:
             w.load(self.path_edit.text())
         w.show()
-        QApplication.instance().setProperty("main_window", w)
+        set_window("main_window", w)
         self.replaced = True
         self.close()
-        home = alive(QApplication.instance().property("home"))
+        home = window("home")
         if home:
             home.build()
 
@@ -1523,10 +1523,25 @@ def excepthook(etype, value, tb):
 
 
 # ---------------------------------------------------------------- home: write or play
+_WINDOWS = {}  # name -> the open window of that kind (Python references: a QObject property holding a
+               # deleted window returns a dangling pointer and crashes on use)
+
+
+def window(name):
+    """The open window registered under `name`, else None."""
+    return alive(_WINDOWS.get(name))
+
+
+def set_window(name, w):
+    _WINDOWS[name] = w
+    w.destroyed.connect(lambda *_: _WINDOWS.get(name) is w and _WINDOWS.pop(name, None))
+
+
 def alive(w):
     """w if it is a window that still exists (closed windows are deleted), else None."""
+    import shiboken6
     try:
-        return w if w is not None and w.isVisible() else None
+        return w if w is not None and shiboken6.isValid(w) and w.isVisible() else None
     except RuntimeError:  # already deleted
         return None
 
@@ -1540,20 +1555,20 @@ def _raise(w):
 
 def show_home():
     app = QApplication.instance()
-    h = alive(app.property("home"))
+    h = window("home")
     if not h:
         h = Home()
-        app.setProperty("home", h)
+        set_window("home", h)
     _raise(h)
 
 
 def open_writer(path=None):
     app = QApplication.instance()
-    w = alive(app.property("main_window"))
+    w = window("main_window")
     if not w:
         w = Main()
         w.setAttribute(Qt.WA_DeleteOnClose)
-        app.setProperty("main_window", w)
+        set_window("main_window", w)
     _raise(w)
     if path:
         w.load(path)
@@ -1563,12 +1578,12 @@ def open_writer(path=None):
 def open_library():
     import library
     app = QApplication.instance()
-    w = alive(app.property("library_window"))
+    w = window("library_window")
     if not w:
         w = library.LibraryWindow()
         w.setAttribute(Qt.WA_DeleteOnClose)
         w.home_action.triggered.connect(show_home)
-        app.setProperty("library_window", w)
+        set_window("library_window", w)
     _raise(w)
     return w
 
@@ -1577,12 +1592,12 @@ def open_player(score=None, audio=None):
     import player
     player.LANG = LANG
     app = QApplication.instance()
-    w = alive(app.property("player_window"))
+    w = window("player_window")
     if not w:
         w = player.Player()
         w.setAttribute(Qt.WA_DeleteOnClose)
         w.home_action.triggered.connect(show_home)
-        app.setProperty("player_window", w)
+        set_window("player_window", w)
     _raise(w)
     if score:
         w.load_score(score, audio)
@@ -1753,7 +1768,7 @@ class Home(QMainWindow):
             return
         LANG = lang
         self.qs.setValue("lang", LANG)
-        w = alive(QApplication.instance().property("main_window"))
+        w = window("main_window")
         if w and not w.job:
             w.lang.setCurrentIndex(w.lang.findData(LANG))  # rebuilds the writer, which rebuilds this page
         self.build()

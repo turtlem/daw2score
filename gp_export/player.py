@@ -6,7 +6,7 @@ shows a Guitar Pro score as tab + rhythm with a cursor that follows the audio.
 A .gp with an embedded audio track (written with a backing track, GP8) plays that track when no audio is given.
 Separation: separate.py (Demucs ONNX), stems cached per audio file. Audio out: sounddevice (PortAudio).
 """
-import bisect, collections, math, os, sys, threading
+import bisect, collections, math, os, re, sys, threading
 
 import numpy as np
 
@@ -405,18 +405,19 @@ def count_in(score, audio_sec, bars, speed=1.0):
 
 # ---------------------------------------------------------------- score view
 
-BG = INK = MUTE = LINE = ACCENT = CURSOR = PLAYBAR = ACCENT2 = LOOPC = None
+BG = INK = MUTE = LINE = ACCENT = CURSOR = PLAYBAR = ACCENT2 = LOOPC = CHORDC = None
 
 
 def set_colors():
     """Tab view colours from the current theme (theme.apply calls it again on a change)."""
     import theme
-    global BG, INK, MUTE, LINE, ACCENT, CURSOR, PLAYBAR, ACCENT2, LOOPC
+    global BG, INK, MUTE, LINE, ACCENT, CURSOR, PLAYBAR, ACCENT2, LOOPC, CHORDC
     c = theme.C
     BG, INK, MUTE, LINE, ACCENT, ACCENT2 = (QColor(c[k]) for k in ("tab_bg", "tab_ink", "tab_mute", "tab_line",
                                                                      "tab_accent", "tab_accent2"))
     CURSOR, PLAYBAR = QColor(*c["tab_cursor"]), QColor(*c["tab_playbar"])
     LOOPC = QColor(234, 88, 12, 26)  # loop bars: a light orange wash
+    CHORDC = QColor(29, 78, 216)     # chord names (the score stays paper-white in both themes)
     try:
         from PySide6.QtWidgets import QApplication
         for w in QApplication.allWidgets():
@@ -436,8 +437,102 @@ DRUM_POS = {35: (7, 0), 36: (7, 0), 38: (3, 0), 40: (3, 0), 37: (3, 1), 91: (3, 
             46: (-1, 2), 44: (9, 1), 49: (-2, 1), 57: (-2, 1), 55: (-2, 1), 52: (-2, 1), 51: (0, 1), 59: (0, 1),
             93: (0, 1), 53: (0, 3), 50: (1, 0), 48: (1, 0), 47: (2, 0), 45: (2, 0), 43: (5, 0), 41: (5, 0),
             39: (3, 1), 54: (-1, 1), 56: (1, 1)}
+# standard staff: pitch class -> (letter C=0..B=6, alteration), spelled with sharps or with flats
+SPELL_SHARP = [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (3, 0), (3, 1), (4, 0), (4, 1), (5, 0), (5, 1), (6, 0)]
+SPELL_FLAT = [(0, 0), (1, -1), (1, 0), (2, -1), (2, 0), (3, 0), (4, -1), (4, 0), (5, -1), (5, 0), (6, -1), (6, 0)]
+SHARP_ORDER, FLAT_ORDER = [3, 0, 4, 1, 5, 2, 6], [6, 2, 5, 1, 4, 0, 3]
+CLEF_TOP = {"treble": 45, "treble8": 38, "bass": 33}  # diatonic index (octave * 7 + letter) of the top line:
+                                                      # F5, F4 (treble clef an octave down: male voice), A3
+# key signature: half spaces below the top line of each sharp / flat, in each clef
+KEY_POS = {("treble", 1): [0, 3, -1, 2, 5, 1, 4], ("treble", -1): [4, 1, 5, 2, 6, 3, 7],
+           ("bass", 1): [2, 5, 1, 4, 7, 3, 6], ("bass", -1): [6, 3, 7, 4, 8, 5, 9]}
+
+
+def draw_accidental(p, acc, cx, cy, g, col):
+    """Sharp (1), flat (-1) or natural (0) centred on (cx, cy), drawn with lines (the font glyphs come out
+    as coloured emoji on Windows)."""
+    from PySide6.QtGui import QPainterPath
+    h = g * 0.62  # half height of the vertical strokes
+    p.setBrush(Qt.NoBrush)
+    if acc == 1:
+        p.setPen(QPen(col, 1))
+        for dx in (-g * 0.13, g * 0.13):
+            p.drawLine(QPointF(cx + dx, cy - h - g * 0.05), QPointF(cx + dx, cy + h))
+        p.setPen(QPen(col, g * 0.13))
+        for dy in (-g * 0.2, g * 0.2):
+            p.drawLine(QPointF(cx - g * 0.3, cy + dy + g * 0.08), QPointF(cx + g * 0.3, cy + dy - g * 0.08))
+    elif acc == -1:
+        p.setPen(QPen(col, 1.1))
+        x = cx - g * 0.18
+        p.drawLine(QPointF(x, cy - h * 1.5), QPointF(x, cy + g * 0.4))
+        path = QPainterPath(QPointF(x, cy + g * 0.4))
+        path.cubicTo(QPointF(x + g * 0.55, cy + g * 0.05), QPointF(x + g * 0.45, cy - g * 0.35), QPointF(x, cy - g * 0.05))
+        p.setPen(QPen(col, 1.4))
+        p.drawPath(path)
+    else:
+        p.setPen(QPen(col, 1))
+        lx, rx = cx - g * 0.15, cx + g * 0.15
+        p.drawLine(QPointF(lx, cy - h * 1.1), QPointF(lx, cy + g * 0.25))
+        p.drawLine(QPointF(rx, cy - g * 0.25), QPointF(rx, cy + h * 1.1))
+        p.setPen(QPen(col, g * 0.12))
+        p.drawLine(QPointF(lx, cy - g * 0.17), QPointF(rx, cy - g * 0.27))
+        p.drawLine(QPointF(lx, cy + g * 0.27), QPointF(rx, cy + g * 0.17))
+
+
+def notation(t):
+    """How a track is drawn: "drums", "tab" (guitars, basses and other fretted instruments) or "staff"
+    (keys, voice, winds, strings...: a standard staff)."""
+    if t.get("percussion"):
+        return "drums"
+    if 24 <= (t.get("program") or 0) <= 39 or re.search(r"gtr|guit|bass|basse|ukul|banjo|mando|tab", t.get("name") or "", re.I):
+        return "tab"
+    return "staff"
+
+
+def note_pitch(t, n):
+    if n.get("p") is not None:
+        return n["p"]
+    tun = t["tuning"]
+    return tun[len(tun) - n["s"]] + n["f"] + (t.get("capo") or 0) if tun and n.get("s", 0) >= 1 else 60
+
+
 REST_GLYPH = {1: "\U0001D13B", 2: "\U0001D13C", 4: "\U0001D13D", 8: "\U0001D13E", 16: "\U0001D13F",
               32: "\U0001D140", 64: "\U0001D141"}
+
+
+def overlay(sc):
+    """What is shown above every track: ({master bar: [(tick in bar, chord name)]}, {master bar: (section
+    name, proposed)}). Chords = the score's chord names, else detected from the notes; sections = the
+    score's markers, else proposed (sheet.inputs, as on the song sheet). Chords are written where they
+    change, on the first time each bar is played. Cached on the score."""
+    if getattr(sc, "_overlay", None) is not None:
+        return sc._overlay
+    chords, secs = {}, {}
+    try:
+        import onepager, sheet
+        _, labels, sections, origin, named = sheet.inputs(sc)
+        if not named:
+            labels = onepager.smooth(labels)
+        proposed = origin != "score"
+        seen, prev = set(), None
+        for k, m in enumerate(sc.timeline):
+            b = m["bar"]
+            first = b not in seen
+            seen.add(b)
+            if first and sections.get(k + 1):
+                secs[b] = (sections[k + 1], proposed)
+            beats = range(-(-m["start"] // QN), -(-m["end"] // QN))
+            seq = [(i, labels[i] if i < len(labels) else "N") for i in beats]
+            if any(c != "N" for _, c in seq):
+                seq = [(i, c) for i, c in seq if c != "N"]
+            for i, c in seq:
+                if c != prev and c != "N" and first:
+                    chords.setdefault(b, []).append((max(0, i * QN - m["start"]), c))
+                prev = c
+    except Exception as e:  # noqa: BLE001 - the score still shows without them
+        print("chords/sections:", e, flush=True)
+    sc._overlay = (chords, secs)
+    return sc._overlay
 
 
 class TabView(QWidget):
@@ -462,29 +557,70 @@ class TabView(QWidget):
         self.f_rest = QFont("Segoe UI Symbol", 13)
         self.f_src = QFont("Segoe UI", 7)
         self.f_src.setItalic(True)
+        self.f_chord = QFont("Segoe UI", 9)
+        self.f_chord.setBold(True)
+        self.f_part = QFont("Segoe UI", 9)
+        self.f_part.setItalic(True)
+        self.chords, self.parts = {}, {}
 
     # geometry
     def strings(self):
         t = self.score.tracks[self.track]
-        return 5 if t["percussion"] else max(1, len(t["tuning"]))
+        return 5 if self.mode != "tab" else max(1, len(t["tuning"]))
+
+    def update_mode(self):
+        """Notation of the current track; for a staff its clef (from the median pitch) and the widest key."""
+        t = self.score.tracks[self.track] if self.score else None
+        self.mode = notation(t) if t else "tab"
+        self.clef, self.key_w, self.low, self.high = "treble", 0, 0, 0
+        if self.mode == "staff":
+            ps = [note_pitch(t, n) for bar in t["bars"] for v in bar for bt in v for n in bt["notes"] if not n.get("x")]
+            med = float(np.median(ps)) if ps else 70
+            voice = 52 <= (t.get("program") or 0) <= 54 or re.search(r"voc|voix|chant|voice|sing|lead", t.get("name") or "", re.I)
+            if voice and 48 <= med < 65:  # female voices sit around G4-C5
+                self.clef = "treble8"  # tenor / baritone voice: written an octave higher, as usual
+            elif med < 57:
+                self.clef = "bass"
+            self.key_w = max((abs(k) for k in t.get("keys") or [0]), default=0)
+            if ps:  # half spaces the lowest notes go under the bottom line (95th percentile: room for the
+                lo = float(np.percentile(ps, 3))  # usual range, a rare low note may touch the rhythm)
+                L = SPELL_SHARP[int(lo) % 12][0]
+                self.low = max(0, CLEF_TOP[self.clef] - (int(lo) // 12 * 7 + L) - 8)
+                hi = int(np.percentile(ps, 97))  # half spaces above the top line
+                self.high = max(0, hi // 12 * 7 + SPELL_SHARP[hi % 12][0] - CLEF_TOP[self.clef])
+
+    def left(self):
+        """Left margin: tuning letters, or clef + key signature."""
+        return 34 + (7 * min(7, self.key_w) if self.mode == "staff" else 0)
+
+    def below(self):
+        """Space between the bottom staff line and the rhythm (notes under a standard staff need room)."""
+        if self.mode != "staff":
+            return 12
+        return 12 + min(6, max(2, self.low / 2 + 1)) * self.gap()
 
     def gap(self):
         return 13 * self.zoom
 
     def head(self):
         """Space above the staff (section name, bar number; drums: cymbals above the top line)."""
-        return 44 if self.score.tracks[self.track]["percussion"] else 52  # room for bends above the staff
+        base = 44 if self.mode == "drums" else 52  # room for bends / high notes above the staff
+        high = max(0.0, min(6.0, self.high / 2) * self.gap() - 12) if self.mode == "staff" else 0
+        return base + (16 if self.chords else 0) + high  # chord line, high notes over ledger lines
 
     def row_height(self):
-        extra = 0 if self.score.tracks[self.track]["percussion"] else 22  # palm mute / let ring lines
-        return self.head() + (self.strings() - 1) * self.gap() + 44 + 18 + extra
+        extra = 22 if self.mode == "tab" else 0  # palm mute / let ring lines
+        return self.head() + (self.strings() - 1) * self.gap() + self.below() + 32 + 18 + extra
 
     def set_score(self, score, track=0):
         self.score, self.track, self.cursor = score, track, None
+        self.chords, self.parts = overlay(score) if score else ({}, {})
+        self.update_mode()
         self.relayout()
 
     def set_track(self, k):
         self.track = k
+        self.update_mode()
         self.relayout()
 
     def resizeEvent(self, e):
@@ -518,7 +654,7 @@ class TabView(QWidget):
             self.update()
             return
         W = max(400, self.width())
-        left, right = 34, 12
+        left, right = self.left(), 12
         h = self.row_height()
         y, row, x = 10, [], left
         widths = [self.bar_width(b) for b in range(len(self.score.bars))]
@@ -642,7 +778,9 @@ class TabView(QWidget):
             # tuning letters at the start of the row
             p.setFont(self.f_small)
             p.setPen(MUTE)
-            if tr["tuning"] and not tr["percussion"]:
+            if self.mode == "staff":
+                self.paint_clef(p, x0, top, g, tr.get("keys", [0])[row[0]] if tr.get("keys") else 0)
+            elif tr["tuning"] and self.mode == "tab":
                 for i, m in enumerate(tr["tuning"]):
                     p.drawText(QRectF(x0 - 30, top + i * g - 6, 24, 12), Qt.AlignRight | Qt.AlignVCenter,
                                "C C# D D# E F F# G G# A A# B".split()[m % 12])
@@ -675,10 +813,18 @@ class TabView(QWidget):
         p.setPen(MUTE)
         hy = top - self.head() + 16  # header line: bar number, time signature
         p.drawText(QRectF(r.left() + 2, hy, 30, 12), Qt.AlignLeft, str(b + 1))
-        if bar["section"]:
-            p.setFont(self.f_sec)
+        part = self.parts.get(b) or ((bar["section"], False) if bar["section"] else None)
+        if part:
+            name, proposed = part
+            p.setFont(self.f_part if proposed else self.f_sec)
             p.setPen(ACCENT)
-            p.drawText(QRectF(r.left() + 2, hy - 15, 400, 14), Qt.AlignLeft, bar["section"])
+            p.drawText(QRectF(r.left() + 2, hy - 15, 400, 14), Qt.AlignLeft,
+                       T("Partie ", "Part ") + name if proposed else name)
+        if b in self.chords:
+            p.setFont(self.f_chord)
+            p.setPen(CHORDC)
+            for pos, name in self.chords[b]:
+                p.drawText(QRectF(self.beat_x(b, pos) - 4, hy + 14, 120, 15), Qt.AlignLeft | Qt.AlignVCenter, name)
         src = tr.get("src")
         if src and src[b] is not None and (b == 0 or src[b - 1] != src[b]):
             p.setFont(self.f_src)  # merged track: name of the track the bar comes from
@@ -701,6 +847,11 @@ class TabView(QWidget):
                 p.drawText(rr, Qt.AlignCenter, txt)
         voices = tr["bars"][b] if b < len(tr["bars"]) else []
         fm = QFontMetricsF(self.f_fret)
+        if self.mode == "staff":
+            self.paint_staff_notes(p, b, tr, voices, top, g)
+            for vi, voice in enumerate(voices[:1]):
+                self.paint_rhythm(p, b, voice, bottom + self.below())
+            return
         for vi, voice in enumerate(voices):
             for beat in voice:
                 x = self.beat_x(b, beat["pos"])
@@ -898,6 +1049,88 @@ class TabView(QWidget):
             p.drawPath(path)
             head(xp + 9, y - 4, False)
 
+    def paint_clef(self, p, x0, top, g, key):
+        """Clef and key signature in the left margin of a standard staff row."""
+        left = x0 - self.left()
+        f = QFont("Segoe UI Symbol", 1)
+        treble = self.clef != "bass"
+        f.setPixelSize(int(g * (4.6 if treble else 3.4)))
+        p.setFont(f)
+        p.setPen(INK)
+        if treble:
+            p.drawText(QRectF(left + 2, top - 2.2 * g, 30, 7.4 * g), Qt.AlignLeft | Qt.AlignVCenter, "\U0001D11E")
+            if self.clef == "treble8":  # treble clef an octave down (male voice)
+                p.setFont(self.f_small)
+                p.drawText(QRectF(left + 2, top + 4.6 * g, 20, 10), Qt.AlignCenter, "8")
+                p.setFont(f)
+        else:
+            p.drawText(QRectF(left + 3, top - 1.05 * g, 30, 4 * g), Qt.AlignLeft | Qt.AlignTop, "\U0001D122")
+        if key:
+            f.setPixelSize(int(g * 1.5))
+            p.setFont(f)
+            sign = 1 if key > 0 else -1
+            for i, half in enumerate(KEY_POS[("treble" if treble else "bass", sign)][:min(7, abs(key))]):
+                y = top + half * g / 2
+                draw_accidental(p, sign, left + 37 + 7 * i, y, g, INK)
+
+    def paint_staff_notes(self, p, b, tr, voices, top, g):
+        """Note heads of every voice on a standard staff: spelled from the bar's key signature (sharps, or
+        flats in flat keys), accidentals remembered through the bar, ledger lines, seconds side by side."""
+        key = (tr.get("keys") or [0] * (b + 1))[b] if b < len(tr.get("keys") or []) else 0
+        spell = SPELL_FLAT if key < 0 else SPELL_SHARP
+        keyalt = [0] * 7
+        for L in (SHARP_ORDER if key > 0 else FLAT_ORDER)[:min(7, abs(key))]:
+            keyalt[L] = 1 if key > 0 else -1
+        state = {}  # (letter, octave) -> alteration in force in this bar
+        dtop = CLEF_TOP[self.clef]
+        r = g * 0.34
+        events = sorted(((bt["pos"], vi, bt) for vi, v in enumerate(voices) for bt in v if bt["notes"]),
+                        key=lambda e: (e[0], e[1]))
+        f_acc = QFont("Segoe UI Symbol", 1)
+        f_acc.setPixelSize(int(g * 1.25))
+        for pos, vi, bt in events:
+            x = self.beat_x(b, pos)
+            heads = []
+            for nt in bt["notes"]:
+                pitch = note_pitch(tr, nt)
+                L, alt = spell[pitch % 12]
+                octv = pitch // 12
+                d = octv * 7 + L
+                shown = state.get((L, octv), keyalt[L])
+                acc = None if alt == shown or nt.get("tie") else alt
+                if not nt.get("tie"):
+                    state[(L, octv)] = alt
+                heads.append((dtop - d, acc, nt))
+            heads.sort(key=lambda h: -h[0])  # lowest first
+            prev, dx0 = None, 0
+            for half, acc, nt in heads:
+                dx = 2.3 * r if prev is not None and prev - half == 1 and dx0 == 0 else 0
+                dx0 = dx
+                prev = half
+                y = top + half * g / 2
+                hx = x + dx
+                p.setPen(QPen(LINE, 1))
+                for lh in list(range(-2, half - 1, -2)) + list(range(10, half + 1, 2)):
+                    ly = top + lh * g / 2
+                    p.drawLine(QPointF(hx - r * 1.9, ly), QPointF(hx + r * 1.9, ly))
+                col = MUTE if nt.get("tie") else INK
+                if acc is not None:
+                    p.setFont(f_acc)
+                    p.setPen(col)
+                    draw_accidental(p, acc, x - r * 1.3 - g * 0.5, y, g, col)
+                if nt.get("x"):
+                    p.setPen(QPen(col, 1.5))
+                    p.drawLine(QPointF(hx - r, y - r), QPointF(hx + r, y + r))
+                    p.drawLine(QPointF(hx - r, y + r), QPointF(hx + r, y - r))
+                elif bt["dur"] >= 4:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(col)
+                    p.drawEllipse(QRectF(hx - r * 1.25, y - r, 2.5 * r, 2 * r))
+                    p.setBrush(Qt.NoBrush)
+                else:  # whole and half notes: hollow
+                    p.setPen(QPen(col, 1.4))
+                    p.drawEllipse(QRectF(hx - r * 1.2, y - r * 0.9, 2.4 * r, 1.8 * r))
+
     def paint_drum(self, p, x, top, g, midi):
         half, head = DRUM_POS.get(midi, (3, 0))
         y = top + half * g / 2
@@ -989,13 +1222,22 @@ class SepWorker(QObject):
     progress = Signal(int, int)
     done = Signal(object, str)
 
+    CANCELLED = "cancelled"
+
     def __init__(self, audio):
         super().__init__()
         self.audio = audio
+        self.cancelled = False
 
     def run(self):
+        def progress(k, n):
+            if self.cancelled:  # separate.stems stops between two segments (no stems.json: redone next time)
+                raise KeyboardInterrupt
+            self.progress.emit(k, n)
         try:
-            self.done.emit(separate.stems(self.audio, progress=lambda k, n: self.progress.emit(k, n)), "")
+            self.done.emit(separate.stems(self.audio, progress=progress), "")
+        except KeyboardInterrupt:
+            self.done.emit(None, self.CANCELLED)
         except BaseException as e:  # noqa: BLE001 - SystemExit from a missing model included
             self.done.emit(None, str(e))
 
@@ -1358,6 +1600,11 @@ class Player(QMainWindow):
         self.engine.set_gains(g)
 
     def separate(self):
+        if isinstance(getattr(self, "worker", None), SepWorker) and self.thread:
+            self.worker.cancelled = True  # the button cancels while separating
+            self.sep_btn.setEnabled(False)
+            self.status.setText(T("Annulation de la séparation…", "Cancelling the separation…"))
+            return
         if not self.audio or self.thread:
             return
         if not separate.model_path():
@@ -1372,17 +1619,25 @@ class Player(QMainWindow):
         self.worker = SepWorker(self.audio)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
-        self.worker.progress.connect(lambda k, n: (self.progress.setRange(0, n), self.progress.setValue(k)))
+        self.worker.progress.connect(self.sep_progress)  # a method: runs in the GUI thread (a lambda would
+                                                         # run in the worker's thread and crash Qt)
         self.worker.done.connect(self.separated)
         self.thread.start()
         self.update_buttons()
+
+    def sep_progress(self, k, n):
+        self.progress.setRange(0, n)
+        self.progress.setValue(k)
 
     def separated(self, paths, err):
         self.thread.quit()
         self.thread.wait()
         self.thread = None
+        self.worker = None
         self.progress.setVisible(False)
-        if err or not paths:
+        if err == SepWorker.CANCELLED:
+            self.status.setText(T("Séparation annulée.", "Separation cancelled."))
+        elif err or not paths:
             self.status.setText(T("Échec de la séparation : ", "Separation failed: ") + err)
         else:
             playing, t = self.engine.playing, self.engine.time()
@@ -1428,7 +1683,11 @@ class Player(QMainWindow):
         self.gp_btn.setEnabled(bool(self.score))
         self.fix_btn.setEnabled(bool(self.score and self.engine.n))
         separated = len(self.strips) > 1
-        self.sep_btn.setEnabled(bool(self.audio) and not self.thread and not separated)
+        sep_running = bool(self.thread) and isinstance(getattr(self, "worker", None), SepWorker)
+        self.sep_btn.setText(T("Annuler la séparation", "Cancel the separation") if sep_running else
+                             T("Séparer les instruments", "Separate instruments"))
+        self.sep_btn.setEnabled(sep_running and not self.worker.cancelled or
+                                bool(self.audio) and not self.thread and not separated)
         self.align_btn.setEnabled(bool(self.audio and self.score) and not self.thread)
         self.play_btn.setEnabled(bool(self.engine.n))
 
@@ -1569,7 +1828,7 @@ class Player(QMainWindow):
         w = None
         if "gui" in sys.modules:
             g = sys.modules["gui"]
-            w = g.alive(QApplication.instance().property("library_window"))
+            w = g.window("library_window")
         lib = w.lib if w else library.Library()
         sid = library.song_by_score(lib, self.score.path)
         return lib, sid, (w.save if w else lib.save)
@@ -1810,8 +2069,10 @@ class Player(QMainWindow):
     def closeEvent(self, e):
         self.engine.close()
         if self.thread:
+            if isinstance(getattr(self, "worker", None), SepWorker):
+                self.worker.cancelled = True  # stops at the next segment
             self.thread.quit()
-            self.thread.wait(100)
+            self.thread.wait(15000)  # a thread still running when Python exits crashes it
         super().closeEvent(e)
 
 

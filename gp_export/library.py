@@ -137,6 +137,19 @@ class Library:
         j = max(0, min(len(p["songs"]) - 1, i + step))
         p["songs"].insert(j, p["songs"].pop(i))
 
+    def move_to(self, pid, sid, index):
+        """Moves a song of a playlist so that it lands before the song now at `index` (len = at the end)."""
+        p = self.playlist(pid)
+        if p is None or sid not in p["songs"]:
+            return
+        order = [x for x in p["songs"] if x in self.songs]  # rows as shown (songs_of)
+        index = max(0, min(len(order), index))
+        before = order[index] if index < len(order) else None
+        if before == sid:
+            return
+        p["songs"].remove(sid)
+        p["songs"].insert(p["songs"].index(before) if before else len(p["songs"]), sid)
+
     def songs_of(self, pid=None):
         """Song ids of a playlist (in order), or of the whole library (by title)."""
         if pid:
@@ -474,31 +487,112 @@ def T(fr, en):
 ALL = "__all__"
 
 
+SONG_MIME = "application/x-riffdesk-song"
+
+
 class SongTable(QTableWidget):
     """Songs of the current playlist; files dropped on a row are associated with that song, elsewhere
-    they become new songs."""
+    they become new songs. In a playlist (reorder = True) rows are dragged to change the order."""
     dropped = Signal(list, object)   # paths, song id under the drop (or None)
+    reordered = Signal(str, int)     # song id, row it goes before (rowCount = at the end)
 
     def __init__(self):
         super().__init__(0, 7)
         self.setAcceptDrops(True)
         self.viewport().setAcceptDrops(True)
         self.setDragDropMode(QAbstractItemView.DropOnly)
+        self.reorder = False
+        self._press = None   # (position, song id) of a press that may start a drag
+        self._line = None    # row the dragged song would go before (drop indicator)
+
+    def mousePressEvent(self, e):
+        super().mousePressEvent(e)
+        it = self.itemAt(e.position().toPoint())
+        self._press = (e.position().toPoint(), self.item(it.row(), 0).data(Qt.UserRole)) \
+            if it and self.reorder and e.button() == Qt.LeftButton else None
+
+    def mouseMoveEvent(self, e):
+        if self._press and e.buttons() & Qt.LeftButton and \
+                (e.position().toPoint() - self._press[0]).manhattanLength() >= QApplication.startDragDistance():
+            from PySide6.QtCore import QMimeData
+            from PySide6.QtGui import QDrag
+            md = QMimeData()
+            md.setData(SONG_MIME, self._press[1].encode())
+            drag = QDrag(self)
+            drag.setMimeData(md)
+            self._press = None
+            drag.exec(Qt.MoveAction)
+            self._line = None
+            self.viewport().update()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        self._press = None
+        super().mouseReleaseEvent(e)
+
+    def target_row(self, pos):
+        """Row a song dropped at pos goes before: upper half of a row = before it, lower half = after."""
+        r = self.rowAt(pos.y())
+        if r < 0:
+            return self.rowCount() if pos.y() > 0 else 0
+        rect = self.visualRect(self.model().index(r, 0))
+        return r + (1 if pos.y() > rect.center().y() else 0)
 
     def dragEnterEvent(self, e):
-        if e.mimeData().hasUrls():
+        if e.mimeData().hasUrls() or e.mimeData().hasFormat(SONG_MIME):
             e.acceptProposedAction()
 
     def dragMoveEvent(self, e):
-        if e.mimeData().hasUrls():
+        if e.mimeData().hasFormat(SONG_MIME):
+            self._line = self.target_row(e.position().toPoint())
+            self.viewport().update()
+            e.acceptProposedAction()
+        elif e.mimeData().hasUrls():
             e.acceptProposedAction()
 
+    def dragLeaveEvent(self, e):
+        self._line = None
+        self.viewport().update()
+
     def dropEvent(self, e):
+        if e.mimeData().hasFormat(SONG_MIME):
+            sid = bytes(e.mimeData().data(SONG_MIME)).decode()
+            row = self.target_row(e.position().toPoint())
+            self._line = None
+            self.viewport().update()
+            e.acceptProposedAction()
+            self.reordered.emit(sid, row)
+            return
         paths = [u.toLocalFile() for u in e.mimeData().urls() if u.toLocalFile()]
         it = self.itemAt(e.position().toPoint())
         sid = self.item(it.row(), 0).data(Qt.UserRole) if it else None
         self.dropped.emit(paths, sid)
         e.acceptProposedAction()
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        if self._line is None:
+            return
+        from PySide6.QtGui import QColor, QPainter, QPen
+        import theme
+        if self._line < self.rowCount():
+            y = self.visualRect(self.model().index(self._line, 0)).top()
+        else:
+            y = self.visualRect(self.model().index(self.rowCount() - 1, 0)).bottom() if self.rowCount() else 0
+        p = QPainter(self.viewport())
+        p.setPen(QPen(QColor(theme.C["accent"]), 2))
+        p.drawLine(0, y, self.viewport().width(), y)
+        p.end()
+
+    def keyPressEvent(self, e):
+        if self.reorder and e.modifiers() & Qt.ControlModifier and e.key() in (Qt.Key_Up, Qt.Key_Down):
+            r = self.currentRow()
+            if r >= 0:
+                sid = self.item(r, 0).data(Qt.UserRole)
+                self.reordered.emit(sid, r - 1 if e.key() == Qt.Key_Up else r + 2)
+            return
+        super().keyPressEvent(e)
 
 
 class LibraryWindow(QMainWindow):
@@ -582,6 +676,7 @@ class LibraryWindow(QMainWindow):
         self.table.itemSelectionChanged.connect(self.fill_detail)
         self.table.cellDoubleClicked.connect(lambda r, c: c >= 2 and self.play())
         self.table.dropped.connect(self.dropped)
+        self.table.reordered.connect(self.reorder)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.song_menu)
         mid = QWidget()
@@ -771,6 +866,7 @@ class LibraryWindow(QMainWindow):
                                 T("Supprimer de la bibliothèque", "Delete from the library"))
         self.up_btn.setEnabled(bool(pid))
         self.down_btn.setEnabled(bool(pid))
+        self.table.reorder = bool(pid)
         self.table.blockSignals(True)
         self.table.setRowCount(0)
         for sid in self.lib.songs_of(pid):
@@ -1094,6 +1190,14 @@ class LibraryWindow(QMainWindow):
             return
         self.save()
         self.fill_playlists()
+
+    def reorder(self, sid, row):
+        """A song dragged (or Ctrl+arrows) to another row of the playlist."""
+        pid = self.current_playlist()
+        if pid and sid in self.lib.songs:
+            self.lib.move_to(pid, sid, row)
+            self.save()
+            self.fill_songs(sid)
 
     def move(self, step):
         sid, pid = self.current_song(), self.current_playlist()

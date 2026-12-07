@@ -4,6 +4,17 @@ Versions follow `MAJOR.MINOR.PATCH` (semantic versioning; 0.x while the project 
 
 ## Unreleased
 
+- **Standard staff in the player** for every instrument that is not a guitar or a bass (keys, voice, winds,
+  strings...): treble or bass clef from the track's range (treble clef an octave down for a male voice), key
+  signature, accidentals, ledger lines; guitars and basses keep the tab, drums their staff.
+- **Reorder a playlist:** drag songs up or down in the list (a line shows where it lands), or Ctrl+↑/↓;
+  the ▲/▼ buttons are still there. The new order is shared with the band on the next sync.
+- **Chords and sections in the player:** every track shows the chords (written in the score, else detected
+  from its notes) and the song's parts (markers, else proposed), drums included.
+- **Fixes:** *Edit in Guitar Pro* now opens the score (Guitar Pro needs `--open`); reopening a window after
+  closing it (e.g. *Write the score* after closing the export window) no longer crashes.
+- **Cancel the separation** in the player (the button becomes *Cancel the separation*; closing the player
+  cancels it too). Fixes a crash while separating: the progress bar was updated from the worker thread.
 - **Sync editor, saved loops, metronome:** *Fix the sync…* shows the audio and its attacks under the score: drag
   a bar line (Shift: with the rest of the song) and save. Drag over bars to loop them, save loops with their
   speed (★, shared with the band), and turn on a metronome that follows the sync, the loop and the speed.

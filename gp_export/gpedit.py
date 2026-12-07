@@ -37,10 +37,12 @@ def guitar_pro_exe():
 def open_in_guitar_pro(path):
     """Opens `path` in Guitar Pro (or the default app for the file). Returns the app's name."""
     exe = guitar_pro_exe()
+    path = os.path.normpath(os.path.abspath(path))
     if exe and sys.platform == "darwin":
         subprocess.Popen(["open", "-a", exe, path])
     elif exe:
-        subprocess.Popen([exe, path], close_fds=True)
+        # Guitar Pro's own file association is `GuitarPro.exe --open "%1"`: a bare path only starts the app
+        subprocess.Popen([exe, "--open", path], close_fds=True)
     elif os.name == "nt":
         os.startfile(path)  # noqa: S606 - the app associated with .gp
     else:

@@ -63,6 +63,7 @@ const tracks = score.tracks.map((t) => {
     program: t.playbackInfo.program,
     tuning: staff.stringTuning ? [...staff.stringTuning.tunings] : [], // highest string first
     capo: staff.capo,
+    keys: staff.bars.map((bar) => bar.keySignature || 0), // sharps (> 0) or flats (< 0) of each bar
     bars: staff.bars.map((bar) =>
       bar.voices
         .filter((v) => !v.isEmpty)
@@ -82,7 +83,7 @@ const tracks = score.tracks.map((t) => {
             vib: beat.vibrato || undefined,
             pick: beat.pickStroke || undefined,
             notes: beat.notes.map((n) => {
-              const o = { s: n.string, f: n.fret };
+              const o = { s: n.string, f: n.fret, p: n.realValue }; // p: sounding MIDI pitch (any instrument)
               if (t.isPercussion) {
                 // GM note: the track's articulation list, else alphaTab's GP7 default ids (= GM numbers)
                 const arts = t.percussionArticulations, i = n.percussionArticulation;
