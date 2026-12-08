@@ -112,6 +112,7 @@ def display(name, key=None):
     """Chord label for reading: "N" -> N.C.; sharps written as flats in flat keys."""
     if name == "N":
         return "N.C."
+    name = re.sub(r"\s*\(no ?\d+\)", "", name)  # omitted notes (Guitar Pro "(no5)"): noise on a sheet
     m = re.match(r"([A-G]#?)(.*)", name)
     if m and key and key.rstrip("m") in ("F", "Bb", "Eb", "Ab", "Db", "Dm", "Gm", "Cm", "Fm") and m.group(1) in FLAT:
         return FLAT[m.group(1)] + m.group(2)
@@ -225,6 +226,7 @@ INK, MUTE, LINE, CHIP, ACCENT = (0.11, 0.11, 0.12), (0.43, 0.43, 0.45), (0.80, 0
     (0.71, 0.27, 0.11)
 LYR = (0.2, 0.2, 0.2)
 MIN_SCALE = 0.6  # the page shrinks down to this before using a second page
+MAX_SCALE = 1.2  # and grows up to this when it leaves room
 _WIN = os.environ.get("WINDIR", "C:/Windows") + "/Fonts/"
 FONT_FILES = [(_WIN + "segoeui.ttf", _WIN + "segoeuib.ttf"), (_WIN + "arial.ttf", _WIN + "arialbd.ttf"),
               ("/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
@@ -252,13 +254,17 @@ def fonts():
     return _FONTS[0]
 
 
-def _fit(text, font, size, width):
-    """Text and font size fitting width: shrunk down to 75 %, then cut with an ellipsis."""
+def _fit(text, font, size, width, low=0.75):
+    """Text and font size fitting width: shrunk down to `low`, then cut with an ellipsis (two chords
+    in a bar first lose their double space)."""
     from reportlab.pdfbase.pdfmetrics import stringWidth
     w = stringWidth(text, font, size)
     if w <= width:
         return text, size
-    size = max(size * 0.75, size * width / w)
+    if "  " in text:
+        text = text.replace("  ", " ")
+        w = stringWidth(text, font, size)
+    size = max(size * low, min(size, size * width / w * 0.995))  # 0.995: rounding
     while len(text) > 1 and stringWidth(text, font, size) > width:
         text = text[:-2] + "…"
     return text, size
@@ -294,16 +300,18 @@ def _wrap(text, font, size, width):
 class _Layout:
     """Sizes at a given scale, in points; y is measured downwards from the top margin."""
 
-    def __init__(self, scale, has_extra):
+    def __init__(self, scale, extra_w=0, side_lyrics=True):
+        """extra_w: width of the column of unplaced lyrics (0 = none); side_lyrics: some section has its
+        own lyrics (next to its grid), else the grid takes the whole width."""
         from reportlab.lib.pagesizes import A4
         from reportlab.lib.units import mm
         self.s, self.mm = scale, mm
         self.pw, self.ph = A4
         self.margin = 12 * mm
         self.width = self.pw - 2 * self.margin
-        self.extra_w = 50 * mm if has_extra else 0
-        self.main_w = self.width - (self.extra_w + 6 * mm if has_extra else 0)
-        self.grid_w = min(112 * mm, self.main_w * 0.66)
+        self.extra_w = extra_w
+        self.main_w = self.width - (self.extra_w + 6 * mm if extra_w else 0)
+        self.grid_w = min(112 * mm, self.main_w * 0.66) if side_lyrics else             min(150 * mm, self.main_w - 12 * mm)  # room for the "x2" marks
         self.times_w = 10 * mm
         self.bar_w = (self.grid_w - self.times_w) / PER_ROW
         self.lyr_x = self.grid_w + 6 * mm
@@ -371,7 +379,12 @@ def write(path, title, info, measures, labels, sections, lyrics=None, bpm=None, 
         return L.pad + max(L.h2_h + rows * L.row_h, lyr) + L.pad
 
     def plan(scale):
-        L = _Layout(scale, bool(extra))
+        from reportlab.lib.units import mm
+        extra_w = 0
+        if extra:  # as wide as the longest line (at this scale), within limits
+            longest = max((stringWidth(x, reg, 9.5 * scale) for x in extra.splitlines()), default=0)
+            extra_w = min(max(longest + 6 * mm, 44 * mm), 66 * mm)
+        L = _Layout(scale, extra_w, any(placed.values()))
         L.chips, chips_h = chips_layout(L)
         L.chips_y = L.f_title * 1.25 + L.f_meta * 1.8
         L.top_h = L.chips_y + chips_h + 8 * L.s
@@ -392,6 +405,12 @@ def write(path, title, info, measures, labels, sections, lyrics=None, bpm=None, 
     while not fits and scale > MIN_SCALE + 1e-9:
         scale = max(MIN_SCALE, scale - 0.04)
         L, pages, fits = plan(scale)
+    while fits and scale < MAX_SCALE - 1e-9:  # fill the page when there is room
+        bigger = plan(min(MAX_SCALE, scale + 0.04))
+        if not bigger[2]:
+            break
+        scale = min(MAX_SCALE, scale + 0.04)
+        L, pages, fits = bigger
 
     own = canvas is None
     c = rl_canvas.Canvas(path, pagesize=(L.pw, L.ph)) if own else canvas
@@ -458,7 +477,7 @@ def write(path, title, info, measures, labels, sections, lyrics=None, bpm=None, 
                             text(x + (L.bar_w - stringWidth("%", reg, L.f_bar)) / 2, yy + L.row_h * 0.7, "%", reg,
                                  L.f_bar, MUTE)
                         else:
-                            s, size = _fit(label, bold, L.f_bar, L.bar_w - 7 * L.s)
+                            s, size = _fit(label, bold, L.f_bar, L.bar_w - 7 * L.s, low=0.62)
                             text(x + 4 * L.s, yy + L.row_h * 0.7, s, bold, size)
                     line(len(row) * L.bar_w, t, len(row) * L.bar_w, b, width=1.4)
                     yy += L.row_h

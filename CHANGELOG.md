@@ -4,6 +4,9 @@ Versions follow `MAJOR.MINOR.PATCH` (semantic versioning; 0.x while the project 
 
 ## Unreleased
 
+- **Song sheet layout:** when no section has its own lyrics the chord grid takes the whole width, the
+  lyrics column is as wide as its longest line, the page grows (up to 120 %) when it has room, and Guitar
+  Pro's "(no5)" omissions are left out of chord names; two long chords in a bar shrink before being cut.
 - **Standard staff in the player** for every instrument that is not a guitar or a bass (keys, voice, winds,
   strings...): treble or bass clef from the track's range (treble clef an octave down for a male voice), key
   signature, accidentals, ledger lines; guitars and basses keep the tab, drums their staff.
