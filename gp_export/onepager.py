@@ -14,11 +14,14 @@ WORDS = {
     "en": {"key": "Key", "bars": "bars", "bar": "bar", "same": "as", "foot": "chords and structure detected automatically "
            "({origin}): check them by ear.", "given": "sections given", "markers": "project markers",
            "proposed": "proposed automatically", "notes": "chords from the score's notes",
-           "foot_score": "structure and chords taken from the score."},
+           "foot_score": "structure and chords taken from the score.",
+           "spread": " Lyrics spread over the sung sections: tag them [Verse]... or place them from the audio."},
     "fr": {"key": "Tonalité", "bars": "mesures", "bar": "mesure", "same": "comme", "foot": "accords et structure détectés "
            "automatiquement ({origin}) : à vérifier à l'oreille.", "given": "sections saisies",
            "markers": "marqueurs du projet", "proposed": "proposée automatiquement",
-           "notes": "accords d'après les notes de la partition", "foot_score": "structure et accords repris de la partition."},
+           "notes": "accords d'après les notes de la partition", "foot_score": "structure et accords repris de la partition.",
+           "spread": " Paroles réparties sur les parties chantées : balisez-les [Couplet]... ou placez-les depuis "
+                     "l'audio."},
 }
 ORIGIN_KEY = {"sections given": "given", "project markers": "markers", "proposed automatically": "proposed",
               "score notes": "notes"}
@@ -221,6 +224,42 @@ def split_lyrics(lyrics, names):
     return placed, "\n\n".join(rest)
 
 
+INSTRUMENTAL = re.compile(r"^(intro|outro|solo|instru|interlude|break|coda|final|fin\b|ending|riff|jam)", re.I)
+
+
+def spread_lyrics(lyrics, secs):
+    """Untagged lyrics -> {section index: text}: stanzas (blank-line blocks, else pairs of lines) given in
+    order to the sung sections (not Intro/Solo/Outro...), each where its middle falls when the lines are
+    laid over those sections in proportion to their bars."""
+    lines = [x.strip() for x in (lyrics or "").splitlines()]
+    blocks, cur = [], []
+    for x in lines + [""]:
+        if x:
+            cur.append(x)
+        elif cur:
+            blocks.append(cur)
+            cur = []
+    if len(blocks) == 1:
+        blocks = [blocks[0][i:i + 2] for i in range(0, len(blocks[0]), 2)]
+    sung = [k for k, (name, _, _) in enumerate(secs) if not INSTRUMENTAL.match(name.strip())] or \
+        list(range(len(secs)))
+    if not blocks or not sung:
+        return {}
+    bars = [max(1, secs[k][2] - secs[k][1]) for k in sung]
+    total_b, total_l = sum(bars), sum(len(b) for b in blocks)
+    edges, acc = [], 0
+    for n in bars:
+        acc += n
+        edges.append(acc / total_b)
+    out, done = {}, 0
+    for b in blocks:
+        mid = (done + len(b) / 2) / total_l
+        done += len(b)
+        k = sung[next(i for i, e in enumerate(edges) if mid <= e + 1e-9)]
+        out.setdefault(k, []).append("\n".join(b))
+    return {k: "\n".join(v) for k, v in out.items()}
+
+
 # ---- PDF rendering (reportlab) ----
 INK, MUTE, LINE, CHIP, ACCENT = (0.11, 0.11, 0.12), (0.43, 0.43, 0.45), (0.80, 0.80, 0.83), (0.94, 0.94, 0.96), \
     (0.71, 0.27, 0.11)
@@ -339,18 +378,24 @@ def write(path, title, info, measures, labels, sections, lyrics=None, bpm=None, 
     key = estimate_key(labels)
     chords = bar_chords(labels, measures)
     secs = section_list(sections, len(measures), chords)
+    spread = False
     if bar_lyrics:
         placed = {k: "\n".join(x for b in range(b0, b1) for x in bar_lyrics.get(b, ()))
                   for k, (_, b0, b1) in enumerate(secs)}
         placed, extra = {k: v for k, v in placed.items() if v}, ""
     else:
         placed, extra = split_lyrics(lyrics, [n for n, _, _ in secs])
+        spread = bool(extra) and not placed and not re.search(r"^\s*\[.+\]\s*$", extra, re.M)
+        if spread:  # no tags at all: always next to the sections, spread over the sung ones
+            placed, extra = spread_lyrics(extra, secs), ""
     bpm = bpm or info["tempo"]
     ts = collections.Counter(f'{m["num"]}/{m["den"]}' for m in measures).most_common(1)[0][0] if measures else \
         f'{info["ts_num"]}/{info["ts_den"]}'
     meta = " · ".join((f"{bpm:g} BPM", ts, f"{W['key']} {display(key) if key else '?'}", bars_word(len(measures))))
     org = W.get(ORIGIN_KEY.get(origin, ""), origin)
     foot = "Riffdesk · " + (W["foot_score"] if origin == "score" else W["foot"].format(origin=org))
+    if spread:
+        foot += W["spread"]
 
     blocks, seen = [], {}  # (name, n bars, grid groups or None, "same as" name or None, lyrics)
     for k, (name, b0, b1) in enumerate(secs):
@@ -436,6 +481,14 @@ def write(path, title, info, measures, labels, sections, lyrics=None, bpm=None, 
         c.setLineWidth(width)
         c.line(X0 + x0, Y(y0), X0 + x1, Y(y1))
 
+    def repeat_sign(x, t, b, d):
+        """Repeat bar line at x between t and b: d = 1 start (thick, thin, dots to the right), -1 end."""
+        line(x, t, x, b, width=2.2)
+        line(x + d * 2.2 * L.s, t, x + d * 2.2 * L.s, b, width=0.7)
+        c.setFillColorRGB(*INK)
+        for f in (0.36, 0.64):
+            c.circle(X0 + x + d * 4.0 * L.s, Y(t + (b - t) * f), 0.75 * L.s, stroke=0, fill=1)
+
     for p, page in enumerate(pages):
         if p:
             c.showPage()
@@ -467,29 +520,31 @@ def write(path, title, info, measures, labels, sections, lyrics=None, bpm=None, 
                 text(0, yy + L.row_h * 0.68, f"= {W['same']} {same}", reg, L.f_bar * 0.95, MUTE)
                 continue
             for rows, times in groups:
-                g0 = yy
-                for row in rows:
+                for r, row in enumerate(rows):
                     t, b = yy + 1.5 * L.s, yy + L.row_h - 1.5 * L.s
+                    start = times > 1 and r == 0               # |: before the repeated rows
+                    end = times > 1 and r == len(rows) - 1    # :| after them
                     for k, (label, kind) in enumerate(row):
                         x = k * L.bar_w
-                        line(x, t, x, b, width=0.8)
-                        if kind == "rpt":
-                            text(x + (L.bar_w - stringWidth("%", reg, L.f_bar)) / 2, yy + L.row_h * 0.7, "%", reg,
-                                 L.f_bar, MUTE)
+                        dx = 4.5 * L.s if start and k == 0 else 0.0
+                        if dx:
+                            repeat_sign(x, t, b, 1)
                         else:
-                            s, size = _fit(label, bold, L.f_bar, L.bar_w - 7 * L.s, low=0.62)
-                            text(x + 4 * L.s, yy + L.row_h * 0.7, s, bold, size)
-                    line(len(row) * L.bar_w, t, len(row) * L.bar_w, b, width=1.4)
+                            line(x, t, x, b, width=0.8)
+                        if kind == "rpt":
+                            text(x + (L.bar_w + dx - stringWidth("%", reg, L.f_bar)) / 2, yy + L.row_h * 0.7, "%",
+                                 reg, L.f_bar, MUTE)
+                        else:
+                            s, size = _fit(label, bold, L.f_bar, L.bar_w - 7 * L.s - dx - (4.5 * L.s if end and
+                                           k == len(row) - 1 else 0), low=0.62)
+                            text(x + 4 * L.s + dx, yy + L.row_h * 0.7, s, bold, size)
+                    xe = len(row) * L.bar_w
+                    if end:
+                        repeat_sign(xe, t, b, -1)
+                        text(xe + 3 * L.s, yy + L.row_h * 0.7, f"×{times}", bold, L.f_bar * 0.9, ACCENT)
+                    else:
+                        line(xe, t, xe, b, width=1.4)
                     yy += L.row_h
-                if times > 1:
-                    tx = PER_ROW * L.bar_w + 3 * L.s
-                    if len(rows) > 1:  # bracket over the repeated rows
-                        top, bot, arm = g0 + 2 * L.s, yy - 2 * L.s, 2.5 * L.s
-                        line(tx, top, tx + arm, top, ACCENT, 0.9)
-                        line(tx, top, tx, bot, ACCENT, 0.9)
-                        line(tx, bot, tx + arm, bot, ACCENT, 0.9)
-                        tx += 4 * L.s
-                    text(tx, (g0 + yy) / 2 + L.f_bar * 0.33, f"×{times}", bold, L.f_bar * 0.9, ACCENT)
     text(0, L.ph - 2 * L.margin, foot, reg, L.f_foot, MUTE)
     if own:
         c.save()

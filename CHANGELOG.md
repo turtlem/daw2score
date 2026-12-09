@@ -4,9 +4,15 @@ Versions follow `MAJOR.MINOR.PATCH` (semantic versioning; 0.x while the project 
 
 ## Unreleased
 
+- **Lyrics always next to the sections on the song sheet:** before a song sheet (or the playlist sheets) the
+  typed lyrics are placed from the audio automatically when they were not placed on this version of the
+  score (vocals of the multitrack, else the separated vocals; about 45 s the first time, then cached; the
+  score itself is not modified). Without audio, untagged lyrics are spread over the sung sections (not
+  Intro/Solo/Outro) in proportion to their length instead of a separate column; `[Verse]`... tags still work.
 - **Song sheet layout:** when no section has its own lyrics the chord grid takes the whole width, the
   lyrics column is as wide as its longest line, the page grows (up to 120 %) when it has room, and Guitar
   Pro's "(no5)" omissions are left out of chord names; two long chords in a bar shrink before being cut.
+  Repeated rows get repeat bar lines (|: … :| ×2), so it is clear which rows the count applies to.
 - **Standard staff in the player** for every instrument that is not a guitar or a bass (keys, voice, winds,
   strings...): treble or bass clef from the track's range (treble clef an octave down for a male voice), key
   signature, accidentals, ledger lines; guitars and basses keep the tab, drums their staff.

@@ -189,12 +189,30 @@ def sheet_path_for(s):
     return os.path.splitext(s["score"])[0] + " - " + gui.T("fiche", "sheet") + ".pdf"
 
 
-def make_sheet(s, out=None):
-    """One-page sheet of the song (structure, chords, its lyrics) from its score. Returns the PDF path."""
+def make_sheet(s, out=None, placed=None):
+    """One-page sheet of the song (structure, chords, its lyrics) from its score. placed = auto_place(s)
+    result (lyrics just placed from the audio). Returns the PDF path."""
     import gui, sheet
     out = out or sheet_path_for(s)
     return sheet.write(s["score"], out, title=s.get("title"), lyrics=s.get("lyrics") or None, lang=gui.LANG,
-                       timed=timed_lyrics(s))
+                       timed=placed["lines"] if placed else timed_lyrics(s))
+
+
+def auto_place(s):
+    """Typed lyrics not placed on this version of the score yet: placed from the audio (the recognition is
+    cached, so only the first time is slow), without writing in the score. -> place_lyrics result to store
+    (lyrics_lines/lyrics_sha), or None (nothing to do, or it failed: the sheet then spreads the lyrics)."""
+    if not (s.get("lyrics") or "").strip() or timed_lyrics(s):
+        return None
+    st = status(s)
+    if not st["score"] or not (st["audio"] or (st["project"] and s.get("made_from") == "project")):
+        return None
+    try:
+        print(f"placing the lyrics of {s.get('title')!r} from the audio...", flush=True)
+        return place_lyrics(s, write_score=False)
+    except Exception as e:  # noqa: BLE001 - the sheet still comes out, lyrics spread over the sections
+        print(f"lyrics not placed from the audio: {e}", flush=True)
+        return None
 
 
 def song_by_score(lib, path):
@@ -1285,8 +1303,29 @@ class LibraryWindow(QMainWindow):
         if not sid:
             return
         s = dict(self.lib.songs[sid])
-        self.run(lambda: make_sheet(s), lambda p: (self.note(T("fiche : ", "sheet: ") + p), self.open_file(p)),
-                 T("Fiche du morceau : ", "Song sheet: ") + s["title"] + "…")
+
+        def work():
+            placed = auto_place(s)
+            return make_sheet(s, placed=placed), placed
+
+        def done(r):
+            path, placed = r
+            self.store_placed({sid: placed})
+            self.note(T("fiche : ", "sheet: ") + path)
+            self.open_file(path)
+        self.run(work, done, T("Fiche du morceau : ", "Song sheet: ") + s["title"] + "…")
+
+    def store_placed(self, placed):
+        """{song id: auto_place result or None}: keep the lyrics placed for the sheets (same as the Lyrics
+        dialog's From the audio, without the score write)."""
+        n = 0
+        for sid, r in placed.items():
+            if r and sid in self.lib.songs:
+                self.lib.update(sid, lyrics_lines=r["lines"], lyrics_sha=r["sha"])
+                n += 1
+        if n:
+            self.save()
+            self.note(T(f"paroles placées depuis l'audio : {n} chanson(s)", f"lyrics placed from the audio: {n} song(s)"))
 
     def playlist_sheets(self):
         pid = self.current_playlist()
@@ -1295,7 +1334,8 @@ class LibraryWindow(QMainWindow):
             QMessageBox.information(self, appinfo.NAME, T("Choisis d'abord une playlist à gauche.",
                                                           "Choose a playlist on the left first."))
             return
-        songs = [self.lib.songs[k] for k in self.lib.songs_of(pid)]
+        ids = list(self.lib.songs_of(pid))
+        songs = [self.lib.songs[k] for k in ids]
         with_score = [s for s in songs if status(s)["score"]]
         if not with_score:
             QMessageBox.information(self, appinfo.NAME, T("Aucune chanson de cette playlist n'a de partition.",
@@ -1308,17 +1348,26 @@ class LibraryWindow(QMainWindow):
         missing = [s["title"] for s in songs if s not in with_score]
         import gui, sheet
         lang = gui.LANG
-        items = [(s["score"], s.get("title"), s.get("lyrics") or None, timed_lyrics(s)) for s in with_score]
+        todo = [(k, dict(s)) for k, s in zip(ids, songs) if s in with_score]
+
+        def work():
+            placed, items = {}, []
+            for k, s in todo:
+                placed[k] = auto_place(s)
+                items.append((s["score"], s.get("title"), s.get("lyrics") or None,
+                              placed[k]["lines"] if placed[k] else timed_lyrics(s)))
+            return sheet.book(items, out, title=p["name"], lang=lang), placed
 
         def done(r):
-            path, failed = r
+            (path, failed), placed = r
+            self.store_placed(placed)
             for title in missing:
                 self.note(T("sans partition, pas de fiche : ", "no score, no sheet: ") + title)
             for title, err in failed:
                 self.note(T("fiche impossible : ", "sheet failed: ") + f"{title} ({err})")
             self.note(T("fiches : ", "sheets: ") + path)
             self.open_file(path)
-        self.run(lambda: sheet.book(items, out, title=p["name"], lang=lang), done,
+        self.run(work, done,
                  T("Fiches de la playlist…", "Playlist sheets…"))
 
     def edit_lyrics(self):
