@@ -2,7 +2,7 @@
 
 Versions follow `MAJOR.MINOR.PATCH` (semantic versioning; 0.x while the project is young).
 
-## Unreleased
+## 0.3.0 — 2026-12-09
 
 - **Lyrics always next to the sections on the song sheet:** before a song sheet (or the playlist sheets) the
   typed lyrics are placed from the audio automatically when they were not placed on this version of the

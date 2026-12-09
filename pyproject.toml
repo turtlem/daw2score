@@ -1,6 +1,6 @@
 [project]
 name = "daw2score"
-version = "0.2.0"
+version = "0.3.0"
 description = "Turn DAW projects (REAPER, DAWproject, stems + MIDI) into Guitar Pro or MusicXML scores"
 requires-python = ">=3.11,<3.12"
 dependencies = [
