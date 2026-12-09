@@ -205,7 +205,10 @@ def separation_model():
     print("exporting the separation model (Demucs htdemucs_6s -> ONNX)...", flush=True)
     subprocess.run([shutil.which("uv") or "uv", "run", "--no-project", "--python", "3.11", "--with", "demucs==4.1.0",
                     "--with", "onnx", "--with", "torch", "--with", "soundfile", "python",
-                    os.path.join(ROOT, "packaging", "export_demucs.py"), out], check=True)
+                    os.path.join(ROOT, "packaging", "export_demucs.py"), out], check=True,
+                   # demucs 4.1 needs sphn, built from source where it has no wheel (Intel Macs): its bundled
+                   # Opus declares an old CMake minimum that CMake 4 refuses without this
+                   env={**os.environ, "CMAKE_POLICY_VERSION_MINIMUM": "3.5"})
 
 
 def main():
