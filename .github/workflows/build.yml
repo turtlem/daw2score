@@ -36,6 +36,15 @@ jobs:
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
       - name: Python environment
         run: uv sync --locked --extra gui
+      - name: Band server address
+        # public (anon) key only, from repository secrets; bundled by riffdesk.spec, never committed
+        env:
+          URL: ${{ secrets.RIFFDESK_SUPABASE_URL }}
+          KEY: ${{ secrets.RIFFDESK_SUPABASE_KEY }}
+        shell: bash
+        run: |
+          if [ -z "$URL" ] || [ -z "$KEY" ]; then echo "no band server secrets: built without it"; exit 0; fi
+          python -c "import json,os; json.dump({'url': os.environ['URL'], 'anon_key': os.environ['KEY']}, open('gp_export/cloud_config.json', 'w'))"
       - name: Build
         run: uv run python packaging/build.py
       - uses: actions/upload-artifact@v4
