@@ -109,7 +109,14 @@ def match_offset(proj_path, audio_path, max_lag=120.0, windows=8, win=10.0):
     import separate
     if separate.SR != SR:
         y = soxr.resample(y, separate.SR, SR)
-    y = y.astype(np.float32)
+    return match_signals(m.astype(np.float32), y.astype(np.float32), max_lag, windows, win)
+
+
+def match_signals(m, y, max_lag=120.0, windows=8, win=10.0):
+    """Where `m` (mono 44.1 kHz) starts in `y` (same): offset in seconds (y time = m time + offset), or
+    (None, reason). See match_offset."""
+    import soxr
+    from scipy.signal import fftconvolve
     R = 2000
     a, b = soxr.resample(m, SR, R), soxr.resample(y, SR, R)
     c = fftconvolve(b, a[::-1], mode="full")

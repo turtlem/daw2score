@@ -321,7 +321,9 @@ def sync(s):
     print("analysing the audio...", flush=True)
     pts = align.align(sc, stems, progress=lambda m: None)
     print("fine-tuning on the attacks...", flush=True)
-    pts = align.refine(sc, pts, align._onsets(stems))
+    ons = align._onsets(stems)
+    pts = align.refine(sc, pts, ons)
+    pts = align.straighten(sc, pts, ons, log=lambda m: print(m, flush=True))
     return align.save(s["score"], s["audio"], pts)
 
 
@@ -793,7 +795,15 @@ class LibraryWindow(QMainWindow):
         self.sync_btn.clicked.connect(self.sync)
         self.folder_btn = QPushButton(T("Ouvrir le dossier", "Open the folder"))
         self.folder_btn.clicked.connect(self.open_folder)
-        for b in (self.play_btn, self.write_btn, self.sheet_btn, self.sep_btn, self.sync_btn, self.folder_btn):
+        self.add_inst_btn = QPushButton("➕ " + T("Ajouter un instrument à la partition…",
+                                                 "Add an instrument to the score…"))
+        self.add_inst_btn.setToolTip(T("Transcrit une basse ou une guitare (piste du multipiste, instrument séparé de "
+                                       "l'audio ou fichier audio) et l'ajoute comme nouvelle piste du .gp",
+                                       "Transcribes a bass or a guitar (multitrack track, instrument separated from "
+                                       "the audio, or an audio file) and adds it as a new track of the .gp"))
+        self.add_inst_btn.clicked.connect(self.add_instrument)
+        for b in (self.play_btn, self.write_btn, self.sheet_btn, self.add_inst_btn, self.sep_btn, self.sync_btn,
+                  self.folder_btn):
             if b in (self.play_btn, self.write_btn, self.sheet_btn):  # a second control on the same line
                 row = QHBoxLayout()
                 row.addWidget(b, 2 if b is self.play_btn else 3)
@@ -961,6 +971,8 @@ class LibraryWindow(QMainWindow):
         self.sync_btn.setEnabled(bool(s) and st.get("audio") and st.get("score") and not busy and
                                  not has_backing(s.get("score")))
         self.folder_btn.setEnabled(bool(s) and any(st.get(k) for k in FIELDS))
+        self.add_inst_btn.setEnabled(bool(s) and bool(st.get("score")) and s["score"].lower().endswith(".gp")
+                                     and bool(st.get("audio") or st.get("project")) and not busy)
 
     # ------------------------------------------------------------ playlists
     def new_playlist(self):
@@ -1015,19 +1027,41 @@ class LibraryWindow(QMainWindow):
         m.exec(self.pl.mapToGlobal(pos))
 
     # ------------------------------------------------------------ songs
+    def attach(self, sid, kind, path):
+        """Sets a file of a song. A score or audio (re)attached starts from scratch: its sync (old and new
+        pair, also when the same file name comes back with other contents) and what was recorded about the
+        previous score (sha, bar count, lyrics placed in time) are dropped, so auto_sync redoes the sync.
+        The typed lyrics and the saved loops are kept."""
+        import align
+        s = self.lib.songs[sid]
+        if kind in ("score", "audio"):
+            old = (s.get("score"), s.get("audio"))
+            new = (path if kind == "score" else s.get("score"), path if kind == "audio" else s.get("audio"))
+            for sc_, au in {old, new}:
+                if exists(sc_) and exists(au):
+                    try:
+                        os.remove(align.sync_path(sc_, au))
+                    except OSError:
+                        pass
+            if kind == "score":
+                for k in ("score_sha", "score_bars", "lyrics_lines", "lyrics_sha"):
+                    s.pop(k, None)
+        self.lib.update(sid, **{kind: path})
+
     def add_paths(self, paths, sid=None):
         """Files dropped or picked: attached to song `sid` by kind, else each one a song of the current
         playlist (an audio and a score with the same name go to the same song)."""
         pid = self.current_playlist()
-        last, skipped = None, []
+        last, skipped, touched = None, [], []
         for p in paths:
             kind = kind_of(p)
             if not kind:
                 skipped.append(os.path.basename(p))
                 continue
             if sid:
-                self.lib.update(sid, **{kind: p})
+                self.attach(sid, kind, p)
                 last = sid
+                touched.append(sid)
                 continue
             twin = None
             if kind != "project":
@@ -1035,10 +1069,11 @@ class LibraryWindow(QMainWindow):
                 twin = next((k for k, s in self.lib.songs.items() if not s.get(kind) and any(
                     s.get(f) and os.path.normcase(os.path.splitext(s[f])[0]) == stem for f in ("audio", "score"))), None)
             if twin:
-                self.lib.update(twin, **{kind: p})
+                self.attach(twin, kind, p)
                 if pid:
                     self.lib.add_to(pid, twin)
                 last = twin
+                touched.append(twin)
             else:
                 last = self.lib.add_path(p, pid)
         self.save()
@@ -1046,6 +1081,7 @@ class LibraryWindow(QMainWindow):
         self.fill_songs(last)
         if skipped:
             self.note(T("ignorés (type inconnu) : ", "ignored (unknown type): ") + ", ".join(skipped))
+        self.auto_sync(touched)
 
     def dropped(self, paths, sid):
         self.add_paths(paths, sid)
@@ -1249,6 +1285,8 @@ class LibraryWindow(QMainWindow):
             return
         m = QMenu(self)
         m.addAction("▶ " + T("Jouer", "Play"), self.play)
+        m.addAction(T("Associer une partition Guitar Pro… (calée automatiquement)",
+                      "Attach a Guitar Pro score… (synced automatically)"), lambda: self.pick("score"))
         m.addAction(T("Ajouter à une playlist…", "Add to a playlist…"), self.add_to_playlist_menu)
         m.addAction(self.remove_btn.text(), self.remove_song)
         m.exec(self.table.viewport().mapToGlobal(pos))
@@ -1284,9 +1322,11 @@ class LibraryWindow(QMainWindow):
     def set_field(self, kind, path):
         sid = self.current_song()
         if sid:
-            self.lib.update(sid, **{kind: path})
+            self.attach(sid, kind, path)
             self.save()
             self.fill_songs(sid)
+            if path and kind in ("score", "audio"):
+                self.auto_sync([sid])
 
     # ------------------------------------------------------------ actions
     def play(self):
@@ -1627,6 +1667,156 @@ class LibraryWindow(QMainWindow):
             s = self.lib.songs[sid]
             self.run(lambda: sync(s), lambda p: self.note(T("calage enregistré : ", "sync saved: ") + p),
                      T("Calage de la partition : ", "Syncing the score: ") + s["title"] + "…")
+
+    def add_instrument(self):
+        """Dialog: which instrument, from where (multitrack track, separated stem, audio file), its name."""
+        from PySide6.QtWidgets import QButtonGroup, QDialog, QDialogButtonBox, QLineEdit, QRadioButton
+        import add_instrument
+        sid = self.current_song()
+        if not sid:
+            return
+        s = self.lib.songs[sid]
+        st = status(s)
+        tracks = add_instrument.sources(s)["tracks"] if st["project"] else []
+        d = QDialog(self)
+        d.setWindowTitle(T("Ajouter un instrument : ", "Add an instrument: ") + s["title"])
+        v = QVBoxLayout(d)
+        kind = QComboBox()
+        kind.addItem(T("Basse", "Bass"), "bass")
+        kind.addItem(T("Guitare (ligne mélodique, une note à la fois)", "Guitar (melody line, one note at a time)"),
+                     "guitar")
+        v.addWidget(QLabel(T("<b>Instrument</b>", "<b>Instrument</b>")))
+        v.addWidget(kind)
+        v.addWidget(QLabel(T("<b>Depuis</b>", "<b>From</b>")))
+        grp = QButtonGroup(d)
+        r_track = QRadioButton(T("une piste du multipiste :", "a track of the multitrack:"))
+        trk = QComboBox()
+        for i, n in tracks:
+            trk.addItem(n, i)
+        r_stem = QRadioButton(T("l'instrument séparé de l'audio de la chanson", "the instrument separated from the "
+                                "song's audio"))
+        r_file = QRadioButton(T("des fichiers audio (DI, pistes du multipiste…) :", "audio files (DI, multitrack "
+                                "tracks…):"))
+        r_file.setToolTip(T("Plusieurs fichiers possibles (Ctrl+clic) : quand l'instrument a été enregistré sur "
+                            "plusieurs pistes (une par passage), choisis-les toutes, elles sont mélangées.",
+                            "Several files allowed (Ctrl+click): when the instrument was recorded on several "
+                            "tracks (one per section), choose them all, they are mixed."))
+        path = QLineEdit()
+        path.setPlaceholderText(T("calé automatiquement sur l'audio de la chanson",
+                                  "synced automatically on the song's audio"))
+        browse = QPushButton("…")
+        browse.setFixedWidth(30)
+        browse.clicked.connect(lambda: (lambda ps: ps and (path.setText(" ; ".join(ps)), r_file.setChecked(True)))(
+            QFileDialog.getOpenFileNames(d, appinfo.NAME, os.path.dirname(s.get("audio") or ""),
+                                         "Audio (" + " ".join("*" + x for x in AUDIO_EXT) + ")")[0]))
+        for b in (r_track, r_stem, r_file):
+            grp.addButton(b)
+        row = QHBoxLayout(); row.addWidget(r_track); row.addWidget(trk, 1); v.addLayout(row)
+        v.addWidget(r_stem)
+        row = QHBoxLayout(); row.addWidget(r_file); row.addWidget(path, 1); row.addWidget(browse); v.addLayout(row)
+        r_track.setEnabled(bool(tracks)); trk.setEnabled(bool(tracks))
+        r_stem.setEnabled(st["audio"]); r_file.setEnabled(st["audio"]); path.setEnabled(st["audio"])
+        browse.setEnabled(st["audio"])
+        name = QLineEdit()
+        v.addWidget(QLabel(T("<b>Nom de la piste</b>", "<b>Track name</b>")))
+        v.addWidget(name)
+
+        def pick_defaults():
+            k = kind.currentData()
+            name.setText({"bass": T("Basse", "Bass"), "guitar": T("Guitare", "Guitar")}[k])
+            words = ("bass", "basse") if k == "bass" else ("gt", "gtr", "guit", "solo", "lead")
+            hit = next((j for j in range(trk.count()) if any(w in trk.itemText(j).lower() for w in words)), None)
+            if hit is not None:
+                trk.setCurrentIndex(hit)
+            (r_track if tracks and (hit is not None or not st["audio"]) else r_stem).setChecked(True)
+        kind.currentIndexChanged.connect(lambda *_: pick_defaults())
+        pick_defaults()
+        note = QLabel(T("La partition garde ses pistes ; la nouvelle s'ajoute à la fin (copie de l'original : "
+                        "<i>nom.before-bass.gp</i>). Dans les reprises, seul le premier passage est écrit.",
+                        "The score keeps its tracks; the new one is added at the end (copy of the original: "
+                        "<i>name.before-bass.gp</i>). In repeats, only the first pass is written."))
+        note.setWordWrap(True)
+        note.setStyleSheet("color:palette(mid)")
+        v.addWidget(note)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText(T("Ajouter", "Add"))
+        bb.accepted.connect(d.accept)
+        bb.rejected.connect(d.reject)
+        v.addWidget(bb)
+        if d.exec() != QDialog.Accepted:
+            return
+        if r_track.isChecked():
+            source = {"track": trk.currentData()}
+        elif r_file.isChecked():
+            files = [x.strip() for x in path.text().split(";") if x.strip()]
+            if not files or not all(os.path.isfile(x) for x in files):
+                QMessageBox.warning(self, appinfo.NAME, T("Choisis un ou plusieurs fichiers audio.",
+                                                          "Choose one or more audio files."))
+                return
+            source = {"file": files if len(files) > 1 else files[0], "offset": None}
+        else:
+            source = {"stem": True}
+        k, nm, s2 = kind.currentData(), name.text().strip() or add_instrument.KINDS[kind.currentData()]["name"], dict(s)
+        same = add_instrument.track_names(s["score"]).count(nm)
+        replace = False
+        if same:
+            box = QMessageBox(self)
+            box.setWindowTitle(appinfo.NAME)
+            box.setText(T(f"La partition a déjà {same} piste(s) « {nm} ». La nouvelle piste la remplace ?",
+                          f"The score already has {same} track(s) \"{nm}\". Replace with the new track?"))
+            rep = box.addButton(T("Remplacer", "Replace"), QMessageBox.AcceptRole)
+            box.addButton(T("Ajouter en plus", "Add another"), QMessageBox.ActionRole)
+            cancel = box.addButton(T("Annuler", "Cancel"), QMessageBox.RejectRole)
+            box.exec()
+            if box.clickedButton() is cancel:
+                return
+            replace = box.clickedButton() is rep
+
+        def done(r):
+            self.check_scores([s2["score"]])  # the score changed: taken into account (sha, lyrics)
+            text = T(f"Piste « {nm} » {'remplacée' if replace else 'ajoutée'} : {r['notes']} notes sur {r['bars']} des "
+                     f"{r['of']} mesures. L'original est gardé à côté (.before-{k}.gp).",
+                     f"Track \"{nm}\" {'replaced' if replace else 'added'}: {r['notes']} notes in {r['bars']} of the "
+                     f"{r['of']} bars. The original is kept next to it (.before-{k}.gp).")
+            if r["sparse"]:
+                QMessageBox.warning(self, appinfo.NAME, text + "\n\n" + T(
+                    "Peu de mesures ont des notes : si l'instrument a été enregistré sur plusieurs pistes (une par "
+                    "passage), recommence en choisissant tous ses fichiers, ils seront mélangés.",
+                    "Few bars have notes: if the instrument was recorded on several tracks (one per section), do "
+                    "it again choosing all its files, they will be mixed."))
+            else:
+                QMessageBox.information(self, appinfo.NAME, text)
+        self.run(lambda: add_instrument.add(s2, k, source, nm, log=lambda m: print(m, flush=True),
+                                            replace=replace), done,
+                 T("Ajout d'un instrument : ", "Adding an instrument: ") + s["title"] + "…")
+
+    def auto_sync(self, todo):
+        """Songs that just got a score or an audio: once they have both and no sync yet, the instruments are
+        separated (the sync is much better on the stems) and the score synced, one song after the other."""
+        todo = list(dict.fromkeys(todo))
+        while todo:
+            s = self.lib.songs.get(todo[0])
+            st = status(s) if s else {}
+            if st.get("audio") and st.get("score") and not st.get("synced"):
+                break
+            todo.pop(0)
+        if not todo:
+            return
+        sid = todo.pop(0)
+        s = dict(self.lib.songs[sid])
+
+        def work():
+            import separate
+            if not separate.cached(s["audio"]):
+                print("separating the instruments first (the sync is more precise on them)...", flush=True)
+                separate_song(s)
+            return sync(s)
+
+        def done(p):
+            self.note(T(f"{s['title']} : partition calée sur l'audio", f"{s['title']}: score synced to the audio"))
+            QTimer.singleShot(0, lambda: self.auto_sync(todo))
+        if not self.run(work, done, T("Calage automatique : ", "Automatic sync: ") + s["title"] + "…"):
+            QTimer.singleShot(5000, lambda: self.auto_sync([sid] + todo))  # another task running: later
 
     # ------------------------------------------------------------ band (cloud)
     def account(self):

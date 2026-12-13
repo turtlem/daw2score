@@ -358,6 +358,50 @@ def refine(sc, points, onsets, radius=0.08, win=4, tol=0.03):
     return out
 
 
+def straighten(sc, points, onsets, tol=0.03, log=print):
+    """A song played at the score's own tempo (recorded to a click): the bar times are put on a straight
+    line (audio = slope * score tempo time + offset) fitted robustly to the DTW points, slope and offset then
+    tuned on the attacks. Kept only when it puts at least as many score onsets on detected attacks as the
+    DTW (a live, drifting performance keeps the DTW). On a song recorded to a click (11/8, 131 bars) the
+    DTW alone was 110 ms off the click in median (up to 1.6 s)."""
+    t = np.array([sc.tempo_sec(sc.timeline[k]["start"]) for k, _ in points])
+    a = np.array([s for _, s in points])
+    if len(t) < 8:
+        return points
+    keep = np.ones(len(t), bool)
+    for lim in (None, 0.4, 0.2, 0.2):
+        m, c = np.polyfit(t[keep], a[keep], 1)
+        res = np.abs(a - (m * t + c))
+        keep = res < (lim if lim else max(0.4, float(np.median(res)) * 3))
+        if keep.sum() < 4:
+            return points
+    if keep.mean() < 0.6 or not 0.8 < m < 1.25:
+        return points
+    hits = _hits(sc)
+    kinds = ["drums"] if len(hits["drums"]) and len(onsets.get("drums", ())) else \
+        [k for k in KINDS if len(hits[k]) and len(onsets.get(k, ()))]
+    if not kinds:
+        return points
+    ts = {k: np.array([sc.tempo_sec(x) for x in hits[k]]) for k in kinds}
+    n_hits = sum(len(ts[k]) for k in kinds)
+
+    def fit(mm, cc):
+        return sum(int(_near(onsets[k], mm * ts[k] + cc, tol).sum()) for k in kinds) / n_hits
+    best = (fit(m, c), m, c)
+    for mm in m * (1 + np.arange(-0.003, 0.0031, 0.0005)):
+        mid = float(np.median(a[keep] - mm * t[keep]))
+        for cc in mid + np.arange(-0.15, 0.1501, 0.005):
+            best = max(best, (fit(mm, cc), mm, cc))
+    f_line, m, c = best
+    sc.set_alignment(points)
+    f_dtw = onset_fit(sc, onsets, tol)
+    log(f"steady tempo check: {keep.mean():.0%} of the bars on a line; onsets on attacks: line {f_line:.0%}, "
+        f"bar by bar {f_dtw:.0%}")
+    if f_line < f_dtw - 0.01:
+        return points
+    return [[k, round(float(m * tk + c), 3)] for (k, _), tk in zip(points, t)]
+
+
 def onset_fit(sc, onsets, tol=0.03):
     """Share of the score's drum hits (else all notes) that land within tol s of a detected onset of the
     same kind, with the score's current timing: a quality check."""
