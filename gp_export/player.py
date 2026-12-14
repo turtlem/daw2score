@@ -13,7 +13,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from PySide6.QtCore import QObject, QPointF, QRectF, QSettings, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QFontMetricsF, QKeySequence, QPainter, QPen
+from PySide6.QtGui import QAction, QColor, QFont, QFontMetricsF, QKeySequence, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout,
                                QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea,
                                QSizePolicy, QSlider, QSpinBox, QSplitter, QToolBar, QVBoxLayout, QWidget)
@@ -535,6 +535,16 @@ def overlay(sc):
     return sc._overlay
 
 
+# alphaTab Direction values (MasterBar.directions): targets drawn as signs, jumps as text
+DIR_SIGNS = {1: "segno", 2: "segno2", 3: "coda", 4: "coda2"}
+DIR_TEXT = {0: ("Fine", "Fine"), 5: ("D.C.", "D.C."), 6: ("D.C. al Coda", "D.C. al Coda"),
+            7: ("D.C. al Double Coda", "D.C. al Double Coda"), 8: ("D.C. al Fine", "D.C. al Fine"),
+            9: ("D.S.", "D.S."), 10: ("D.S. al Coda", "D.S. al Coda"), 11: ("D.S. al Double Coda", "D.S. al Double Coda"),
+            12: ("D.S. al Fine", "D.S. al Fine"), 13: ("D.S.S.", "D.S.S."), 14: ("D.S.S. al Coda", "D.S.S. al Coda"),
+            15: ("D.S.S. al Double Coda", "D.S.S. al Double Coda"), 16: ("D.S.S. al Fine", "D.S.S. al Fine"),
+            17: ("Vers la Coda", "To Coda"), 18: ("Vers la Double Coda", "To Double Coda")}
+
+
 class TabView(QWidget):
     seek = Signal(int, float)  # master bar, fraction of the bar
     select = Signal(int)       # master bar shift-clicked: loop range up to it
@@ -637,12 +647,18 @@ class TabView(QWidget):
         steps = [self.zoom * (12 + 24 * math.sqrt(max(e - p, 1) / QN)) for p, e in zip(pos, ends)]
         return pos, steps
 
-    def ts_width(self, b):
-        """Room for the time signature at the start of a bar where it changes (and of the first bar)."""
+    def has_ts(self, b):
+        """The time signature is written at the first bar and where it changes."""
         bars = self.score.bars
-        if b == 0 or (bars[b - 1]["num"], bars[b - 1]["den"]) != (bars[b]["num"], bars[b]["den"]):
-            return 16 + 6 * self.zoom * max(len(str(bars[b]["num"])), len(str(bars[b]["den"])))
-        return 0
+        return b == 0 or (bars[b - 1]["num"], bars[b - 1]["den"]) != (bars[b]["num"], bars[b]["den"])
+
+    def ts_width(self, b):
+        """Room before the first beat: repeat sign (dots), then the time signature where it is written."""
+        bars = self.score.bars
+        rep = 8 if bars[b]["repeatStart"] else 0
+        if self.has_ts(b):
+            return rep + 18 + 6 * self.zoom * max(len(str(bars[b]["num"])), len(str(bars[b]["den"])))
+        return rep
 
     def bar_width(self, b):
         return sum(self.onsets(b)[1]) + 2 * self.PAD + self.ts_width(b)
@@ -794,25 +810,107 @@ class TabView(QWidget):
             p.fillRect(r, CURSOR)
         p.end()
 
+    def paint_repeats(self, p, b, bar, r, top, n, g):
+        """Repeat signs: thick + thin bar lines and two dots; "xN" over the end when played more than twice."""
+        bottom = top + (n - 1) * g
+        mid, off = top + (n - 1) * g / 2, (g if n % 2 == 0 else g / 2) if n > 1 else 0
+        p.setBrush(INK)
+        for side in ("start", "end"):
+            if side == "start" and not bar["repeatStart"] or side == "end" and not bar["repeatCount"]:
+                continue
+            d = 1 if side == "start" else -1
+            x = r.left() if side == "start" else r.right()
+            pen = QPen(INK, 3)
+            pen.setCapStyle(Qt.FlatCap)
+            p.setPen(pen)
+            p.drawLine(QPointF(x + d * 1.5, top), QPointF(x + d * 1.5, bottom))
+            p.setPen(QPen(INK, 1))
+            p.drawLine(QPointF(x + d * 5, top), QPointF(x + d * 5, bottom))
+            p.setPen(Qt.NoPen)
+            for y in ((mid - off, mid + off) if off else (mid,)):
+                p.drawEllipse(QPointF(x + d * 8.5, y), 1.8, 1.8)
+        p.setBrush(Qt.NoBrush)
+        if bar["repeatCount"] > 2:
+            p.setPen(INK)
+            p.setFont(self.f_small)
+            p.drawText(QRectF(r.right() - 32, top - 14, 30, 12), Qt.AlignRight, f"x{bar['repeatCount']}")
+
+    def paint_ending(self, p, b, r, hy, tx):
+        """Alternate ending bracket ("1.", "2." ... = bits of the ending mask) over the bars it spans."""
+        bars, e = self.score.bars, self.score.bars[b]["ending"]
+        first = b == 0 or bars[b - 1].get("ending") != e
+        last = b + 1 >= len(bars) or bars[b + 1].get("ending") != e
+        y = hy - 1
+        p.setPen(QPen(INK, 1))
+        p.drawLine(QPointF(r.left() + 1, y), QPointF(r.right() - (3 if last else 0), y))
+        if first:
+            p.drawLine(QPointF(r.left() + 1, y), QPointF(r.left() + 1, y + 12))
+            p.setFont(self.f_small)
+            nums = [str(i + 1) for i in range(16) if e >> i & 1]
+            p.drawText(QRectF(tx, hy, 80, 12), Qt.AlignLeft, ", ".join(nums) + ".")
+        if last and self.score.bars[b]["repeatCount"]:  # closed bracket when the ending jumps back
+            p.drawLine(QPointF(r.right() - 3, y), QPointF(r.right() - 3, y + 12))
+
+    def paint_directions(self, p, bar, r, y):
+        """Segno / coda / fine targets at the start of the bar, jumps (D.S., D.C., To Coda) at its end."""
+        dirs = bar.get("directions") or []
+        if not dirs:
+            return
+        p.setFont(self.f_sec)
+        p.setPen(INK)
+        fm = QFontMetricsF(self.f_sec)
+        x = r.left() + 2
+        if bar["section"]:  # after the section name
+            x += QFontMetricsF(self.f_sec).horizontalAdvance(bar["section"]) + 10
+        for d in dirs:
+            if d in DIR_SIGNS:
+                sign = DIR_SIGNS[d]
+                for k in range(2 if sign.endswith("2") else 1):
+                    (self.paint_segno if sign.startswith("segno") else self.paint_coda)(p, x + 6, y + 7)
+                    x += 15
+                x += 4
+        jumps = [DIR_TEXT[d] for d in dirs if d in DIR_TEXT]
+        if jumps:
+            txt = " / ".join(T(*j) for j in jumps)
+            w = fm.horizontalAdvance(txt) + 4
+            p.drawText(QRectF(r.right() - w - 2, y, w, 14), Qt.AlignRight | Qt.AlignVCenter, txt)
+
+    def paint_coda(self, p, x, y):
+        p.setPen(QPen(INK, 1.3))
+        p.drawEllipse(QPointF(x, y), 4, 5)
+        p.drawLine(QPointF(x - 7, y), QPointF(x + 7, y))
+        p.drawLine(QPointF(x, y - 7), QPointF(x, y + 7))
+
+    def paint_segno(self, p, x, y):
+        p.setPen(QPen(INK, 1.6))
+        path = QPainterPath(QPointF(x + 3.5, y - 4.5))
+        path.cubicTo(QPointF(x + 1, y - 8), QPointF(x - 5, y - 5), QPointF(x - 2, y - 1))
+        path.cubicTo(QPointF(x + 1, y + 1), QPointF(x + 5, y + 4), QPointF(x - 3.5, y + 5))
+        p.drawPath(path)
+        p.setPen(QPen(INK, 1))
+        p.drawLine(QPointF(x - 5, y + 6), QPointF(x + 5, y - 6))
+        p.setPen(Qt.NoPen)
+        p.setBrush(INK)
+        p.drawEllipse(QPointF(x - 4.5, y + 0.5), 1.2, 1.2)
+        p.drawEllipse(QPointF(x + 4.5, y - 0.5), 1.2, 1.2)
+        p.setBrush(Qt.NoBrush)
+
     def paint_bar(self, p, b, tr, top, n, g):
         r = self.boxes[b]
         bar = self.score.bars[b]
         bottom = top + (n - 1) * g
-        p.setPen(QPen(INK if bar["repeatStart"] or bar["repeatCount"] else LINE, 1))
+        p.setPen(QPen(LINE, 1))
         p.drawLine(int(r.left()), int(top), int(r.left()), int(bottom))
         p.drawLine(int(r.right()), int(top), int(r.right()), int(bottom))
-        if bar["repeatStart"]:
-            p.setPen(QPen(INK, 2.5))
-            p.drawLine(int(r.left() + 2), int(top), int(r.left() + 2), int(bottom))
-        if bar["repeatCount"]:
-            p.setPen(QPen(INK, 2.5))
-            p.drawLine(int(r.right() - 2), int(top), int(r.right() - 2), int(bottom))
-            p.setFont(self.f_small)
-            p.drawText(QRectF(r.right() - 30, top - 14, 28, 12), Qt.AlignRight, f"x{bar['repeatCount']}")
+        self.paint_repeats(p, b, bar, r, top, n, g)
         p.setFont(self.f_small)
         p.setPen(MUTE)
         hy = top - self.head() + 16  # header line: bar number, time signature
-        p.drawText(QRectF(r.left() + 2, hy, 30, 12), Qt.AlignLeft, str(b + 1))
+        nx = r.left() + (5 if bar.get("ending") else 2)
+        p.drawText(QRectF(nx, hy, 30, 12), Qt.AlignLeft, str(b + 1))
+        if bar.get("ending"):
+            self.paint_ending(p, b, r, hy, nx + QFontMetricsF(self.f_small).horizontalAdvance(str(b + 1)) + 5)
+        self.paint_directions(p, bar, r, hy - 15)
         part = self.parts.get(b) or ((bar["section"], False) if bar["section"] else None)
         if part:
             name, proposed = part
@@ -833,14 +931,15 @@ class TabView(QWidget):
             r2 = QRectF(r.left() + 54, hy, max(10, r.width() - 56), 12)
             p.drawText(r2, Qt.AlignLeft, QFontMetricsF(self.f_src).elidedText(name, Qt.ElideRight, r2.width()))
         tw = self.ts_width(b)
-        if tw:  # time signature: numerator over denominator across the staff
+        if self.has_ts(b):  # time signature: numerator over denominator across the staff
             h = bottom - top
             f = QFont("Segoe UI", 1)
             f.setBold(True)
             f.setPixelSize(max(10, int(h * 0.5)))
             p.setFont(f)
             p.setPen(INK)
-            x0 = r.left() + 4
+            rep = 10 if bar["repeatStart"] else 0  # after the repeat sign
+            x0, tw = r.left() + 4 + rep, tw - rep
             for txt, yc in ((str(bar["num"]), top + h * 0.25), (str(bar["den"]), top + h * 0.75)):
                 rr = QRectF(x0, yc - h * 0.27, tw - 6, h * 0.54)
                 p.fillRect(rr.adjusted(1, 2, -1, -2), BG)
@@ -1265,6 +1364,15 @@ class AlignWorker(QObject):
             self.done.emit(None, str(e))
 
 
+class VolSlider(QSlider):
+    """Stem volume: UNITY = gain 1 (100 %); a double click goes back to it."""
+    UNITY = 80
+
+    def mouseDoubleClickEvent(self, e):
+        self.setValue(self.UNITY)
+        e.accept()
+
+
 class Strip(QWidget):
     changed = Signal()
 
@@ -1275,9 +1383,10 @@ class Strip(QWidget):
         lay.setContentsMargins(4, 2, 4, 2)
         self.label = QLabel(T(*STEM_NAMES.get(name, (name, name))))
         self.label.setAlignment(Qt.AlignCenter)
-        self.vol = QSlider(Qt.Vertical)
+        self.vol = VolSlider(Qt.Vertical)
         self.vol.setRange(0, 100)
-        self.vol.setValue(80)
+        self.vol.setValue(VolSlider.UNITY)
+        self.vol.setToolTip(T("Double-clic : 100 %", "Double click: 100 %"))
         self.vol.setMinimumHeight(70)
         row = QHBoxLayout()
         self.mute = QPushButton("M")
@@ -1595,7 +1704,7 @@ class Player(QMainWindow):
         g = []
         for s in self.strips:
             on = not s.mute.isChecked() and (s.solo.isChecked() or not solo)
-            v = s.vol.value() / 80.0
+            v = s.vol.value() / VolSlider.UNITY
             g.append(v * v if on else 0.0)
         self.engine.set_gains(g)
 

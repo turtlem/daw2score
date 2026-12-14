@@ -53,6 +53,7 @@ const bars = score.masterBars.map((b) => ({
   repeatStart: b.isRepeatStart,
   repeatCount: b.repeatCount,
   ending: b.alternateEndings,
+  directions: b.directions ? [...b.directions] : [], // alphaTab Direction values (segno, coda, D.S. ...)
 }));
 
 const tracks = score.tracks.map((t) => {
