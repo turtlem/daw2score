@@ -55,7 +55,7 @@ The installer is not code-signed yet: Windows SmartScreen may show "Windows prot
 - **Problems:** the log is `%LOCALAPPDATA%\Riffdesk\riffdesk.log` (link in the *?* dialog); attach it to a [GitHub issue](https://github.com/turtlem/daw2score/issues). `Riffdesk.exe --selftest report.txt` checks an installation end to end.
 - **Uninstall:** Windows *Settings → Apps*. Settings, the log and caches in `%LOCALAPPDATA%\Riffdesk` are kept.
 
-### macOS 12+ (Apple Silicon or Intel)
+### macOS 14+ (Apple Silicon or Intel)
 
 Open `Riffdesk-<version>-macos-arm64.dmg` (M1/M2/M3/M4… Macs) or `-macos-x86_64.dmg` (Intel Macs) and drag `Riffdesk.app` onto *Applications*.
 

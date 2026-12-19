@@ -80,7 +80,7 @@ if MAC:
             "CFBundleVersion": VERSION,
             "NSHumanReadableCopyright": "MIT License, (c) turtlem",
             "NSHighResolutionCapable": True,
-            "LSMinimumSystemVersion": "12.0",
+            "LSMinimumSystemVersion": "14.0",
             # projects can be dropped on the Dock icon / opened with the app
             "CFBundleDocumentTypes": [
                 {"CFBundleTypeName": "REAPER project", "CFBundleTypeExtensions": ["rpp"], "CFBundleTypeRole": "Viewer",
